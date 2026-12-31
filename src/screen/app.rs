@@ -110,8 +110,13 @@ impl Activity {
 
 impl App {
     /// Return the screen of a session that starts: main tells it the rest, and gets the messages of the user from it.
-    pub fn new(stop_requested: StopFlag, messages: Sender<String>, happenings: Receiver<Happening>) -> AppResult<App> {
-        let banner = Banner::new(&env::current_dir()?, &home_folder()?);
+    pub fn new(
+        modelo: String,
+        stop_requested: StopFlag,
+        messages: Sender<String>,
+        happenings: Receiver<Happening>,
+    ) -> AppResult<App> {
+        let banner = Banner::new(modelo, &env::current_dir()?, &home_folder()?);
         Ok(App {
             stop_requested,
             messages,
@@ -392,12 +397,12 @@ impl App {
         }
     }
 
-    /// Show the name and the context of the model that was loaded, also in a line of its own when it was loaded again.
+    /// Show the context that the model got when it was loaded, also in a line of its own when it was loaded again.
     fn use_model(&mut self, name: String, context_tokens: u64) {
-        let loaded_before = self.view.banner.model_name.replace(name.clone());
+        let is_a_reload = self.view.banner.context_tokens.is_some();
         self.view.banner.context_tokens = Some(context_tokens);
         self.show_context_in_use();
-        if loaded_before.is_some() {
+        if is_a_reload {
             self.notice(&format!("model: {name}   context: {context_tokens} tokens"), Tone::Muted);
         }
     }

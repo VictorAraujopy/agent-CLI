@@ -1,0 +1,41 @@
+[package]
+name = "agent-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal agent for GGUF or API models."
+
+[[bin]]
+name = "agentcli"
+path = "src/main.rs"
+
+[dependencies]
+# Used through ratatui; it is here only to turn on the copy to the clipboard, which ratatui leaves off.
+crossterm = { version = "0.29", default-features = false, features = ["osc52"] }
+glob = "0.3"
+jiff = "1"
+parking_lot = "0.12"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+rustix = { version = "1", features = ["process"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlite-vec = "0.1"
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+tempfile = "3"
+
+# Two functions need unsafe code, each with the reason beside it; anywhere else it does not compile.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+expect_used = "warn"
+too_many_lines = "warn"
+unwrap_used = "warn"
+wildcard_imports = "warn"

@@ -1,10 +1,8 @@
 .env
 PLANO.md
-.venv/
+CLAUDE.md
 storage/
+target/
 .idea/
-__pycache__/
 .DS_Store
 .claude/settings.local.json
-*.egg-info/
-CLAUDE.md

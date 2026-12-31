@@ -1,7 +1,6 @@
 //! The screen as main uses it: a thread of its own draws it and answers the keys while main runs the session. Main
 //! tells it what to show, and waits for the user only where the session cannot go on without them.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{Builder, JoinHandle};
 
@@ -10,7 +9,6 @@ use ratatui::crossterm::event::{self, Event};
 use crate::AppResult;
 use crate::agent::conversation::TurnEnd;
 use crate::history::queries::SavedConversation;
-use crate::inference::catalog::Catalog;
 use crate::screen::app::App;
 use crate::screen::messages::Tone;
 use crate::screen::terminal::TerminalInUse;
@@ -68,11 +66,11 @@ pub struct Screen {
 
 impl Screen {
     /// Take the terminal over, and start the thread that draws in it and the one that reads the keys.
-    pub fn open(catalog: &Arc<Catalog>) -> AppResult<Screen> {
+    pub fn open() -> AppResult<Screen> {
         let (happenings, happenings_received) = channel();
         let (send_message, messages) = channel();
         let stop_requested = StopFlag::default();
-        let app = App::new(catalog.clone(), stop_requested.clone(), send_message, happenings_received)?;
+        let app = App::new(stop_requested.clone(), send_message, happenings_received)?;
         let terminal = TerminalInUse::take_over()?;
         let thread = Builder::new().name("screen".to_string()).spawn(move || app.run(terminal))?;
         // From here on, leaving early also ends the thread.

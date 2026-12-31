@@ -1,10 +1,10 @@
-//! Loading: starts llama-server with the .gguf file, alone or split with RPC servers, and stops it.
+//! Loading: starts llama-server with a .gguf file, for one of its two tasks, and stops it.
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio, id};
@@ -14,61 +14,53 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, getuid, kill_process, test_kill_process};
 
 use crate::AppResult;
-use crate::inference::http::HttpClient;
+use crate::inference::http::{HttpClient, json_in};
 
 #[cfg(test)]
 mod tests;
 
 const TIME_TO_END_A_SERVER: Duration = Duration::from_secs(10);
 
+/// What a llama-server is started for. It does only one of the two, so each has a server of its own.
+#[derive(Clone, Copy)]
+pub enum Task {
+    /// Writing the replies of the conversation.
+    Generation,
+    /// Turning texts into vectors.
+    Embedding,
+}
+
 /// A llama-server this session started. Dropping it ends the server, so none is left behind by an early return.
 pub struct LocalServer {
     process: Child,
+    pub client: HttpClient,
     log_file: PathBuf,
-    /// Where the lines of this server start in the log, which the earlier servers of the session also wrote to.
+    /// Where the lines of this server start in the log, which the servers it replaced also wrote to.
     log_start: u64,
     /// The file that tells which session started the server.
     record: PathBuf,
 }
 
-/// Start llama-server with the .gguf file, and return it with the way to it once the model is ready to answer.
-pub fn load_model(model_path: &Path, rpc_servers: &[String]) -> AppResult<(LocalServer, HttpClient)> {
+/// Start llama-server with the .gguf file, for that task, and return it once the model is ready.
+pub fn load_model(model_path: &Path, task: Task) -> AppResult<LocalServer> {
     let program = llama_server_in(&env::var_os("PATH").unwrap_or_default())?;
     let folder = folder_of_the_servers_in(&env::temp_dir())?;
-    load_model_with(&program, &folder, model_path, rpc_servers)
+    load_model_with(&program, &folder, model_path, task)
 }
 
 /// Load the model with that llama-server, whose log and record go to the folder.
-fn load_model_with(
-    program: &Path,
-    folder: &Path,
-    model_path: &Path,
-    rpc_servers: &[String],
-) -> AppResult<(LocalServer, HttpClient)> {
+pub(crate) fn load_model_with(program: &Path, folder: &Path, model_path: &Path, task: Task) -> AppResult<LocalServer> {
     if !model_path.is_file() {
         return Err(format!("the model file {} does not exist", model_path.display()).into());
     }
-    for rpc_server in rpc_servers {
-        check_it_answers(rpc_server)?;
-        check_it_speaks_rpc(program, rpc_server, Duration::from_secs(15))?;
-    }
     end_servers_left_behind(folder)?;
-
-    let port = free_port()?;
-    let key = random_key()?;
-    let arguments = server_arguments(model_path, rpc_servers, port);
-    let mut server = start_server(program, &arguments, &key, folder)?;
-    // While it reads a conversation the server sends its progress at every batch, so two minutes with nothing
-    // arriving means it hung; a server that ended closes the connection instead.
-    let longest_silence = Duration::from_secs(120);
-    let address = format!("http://127.0.0.1:{port}");
-    let client = HttpClient::to_this_machine("llama-server", &address, &key, longest_silence);
-    server.wait_until_ready(&client)?;
-    Ok((server, client))
+    let mut server = start_server(program, folder, model_path, task)?;
+    server.wait_until_ready()?;
+    Ok(server)
 }
 
 /// Return the llama-server in the folders of the PATH given, or an error that says what to install.
-fn llama_server_in(folders_of_the_path: &OsStr) -> AppResult<PathBuf> {
+pub(crate) fn llama_server_in(folders_of_the_path: &OsStr) -> AppResult<PathBuf> {
     for folder in env::split_paths(folders_of_the_path) {
         let program = folder.join("llama-server");
         if fs::metadata(&program).is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0) {
@@ -78,7 +70,7 @@ fn llama_server_in(folders_of_the_path: &OsStr) -> AppResult<PathBuf> {
     Err("llama-server was not found on the PATH: install llama.cpp, as the README shows".into())
 }
 
-/// Return this user's folder for the logs of the servers and for which session started each one, creating it if missing.
+/// Return this user's folder for the logs and the records of the servers, creating it if it is missing.
 fn folder_of_the_servers_in(temporary_folder: &Path) -> AppResult<PathBuf> {
     // On Linux every user shares the temporary folder: one another user made or can write to is not used.
     let folder = temporary_folder.join(format!("agent-cli-{}", getuid().as_raw()));
@@ -100,27 +92,57 @@ fn belongs_only_to_this_user(folder: &Path) -> io::Result<bool> {
     Ok(found.is_dir() && owned_by_this_user && closed_to_others)
 }
 
+/// A file of the folder that tells which session started a server.
+struct Record {
+    file: PathBuf,
+    server_id: i32,
+    session_id: i32,
+}
+
 /// End the servers of sessions that closed without ending them, which keep the memory of their models taken.
 fn end_servers_left_behind(folder: &Path) -> AppResult<()> {
-    for entry in fs::read_dir(folder)? {
-        let record = entry?.path();
-        let Some(server_id) = server_of_the_record(&record) else {
-            continue;
-        };
-        // A session writes its record right after its server starts: one still empty is being written now.
-        let Ok(session_id) = fs::read_to_string(&record)?.parse::<i32>() else {
-            continue;
-        };
-        if is_running(session_id) {
+    for record in records_in(folder)? {
+        if is_running(record.session_id) {
             continue;
         }
-        // The number may belong to another program by now: only a llama-server is ended.
-        if program_of(server_id)? == "llama-server" {
-            end_process(server_id);
+        if is_a_llama_server(record.server_id)? {
+            end_process(record.server_id);
         }
-        fs::remove_file(&record)?;
+        fs::remove_file(&record.file)?;
     }
     Ok(())
+}
+
+/// Ask every server of this session to end, and do not wait for them. Their records stay in the folder, so a server
+/// that goes on running is ended by the next session.
+pub fn ask_the_servers_to_end() -> AppResult<()> {
+    ask_servers_of(id().cast_signed(), &folder_of_the_servers_in(&env::temp_dir())?)
+}
+
+/// Ask every server that the session started, as the records of the folder tell, to end.
+fn ask_servers_of(session_id: i32, folder: &Path) -> AppResult<()> {
+    for record in records_in(folder)? {
+        if record.session_id == session_id && is_a_llama_server(record.server_id)? {
+            signal(record.server_id, Signal::TERM);
+        }
+    }
+    Ok(())
+}
+
+/// Return the records in the folder.
+fn records_in(folder: &Path) -> AppResult<Vec<Record>> {
+    let mut records = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let file = entry?.path();
+        let Some(server_id) = server_of_the_record(&file) else {
+            continue;
+        };
+        // A record with no number in it is being written now, or was just removed: its session is running.
+        if let Ok(session_id) = fs::read_to_string(&file).unwrap_or_default().parse() {
+            records.push(Record { file, server_id, session_id });
+        }
+    }
+    Ok(records)
 }
 
 /// Return the process number in the name of a record, or None for any other file of the folder.
@@ -142,14 +164,11 @@ fn is_running(process_id: i32) -> bool {
     }
 }
 
-/// Return the name of the program a process runs, or no name when there is no such process.
-fn program_of(process_id: i32) -> AppResult<String> {
+/// Tell whether the process is a llama-server: the number in a record may belong to another program by now.
+fn is_a_llama_server(process_id: i32) -> AppResult<bool> {
     let finished = Command::new("ps").args(["-p", &process_id.to_string(), "-o", "comm="]).output()?;
-    let path = String::from_utf8_lossy(&finished.stdout).trim().to_string();
-    match Path::new(&path).file_name() {
-        Some(name) => Ok(name.to_string_lossy().to_string()),
-        None => Ok(String::new()),
-    }
+    let program = String::from_utf8_lossy(&finished.stdout).trim().to_string();
+    Ok(Path::new(&program).file_name() == Some(OsStr::new("llama-server")))
 }
 
 /// Ask a process that is not a child of this one to end, wait for it, and kill it if it is still there.
@@ -170,49 +189,6 @@ fn signal(process_id: i32, signal: Signal) {
         // It only fails when the process ended meanwhile, which is what the signal asks for.
         let _ = kill_process(process, signal);
     }
-}
-
-/// Return an error when nothing takes a connection at the address of the RPC server within a few seconds.
-fn check_it_answers(rpc_server: &str) -> AppResult<()> {
-    let is_ip_and_port = match rpc_server.rsplit_once(':') {
-        Some((ip, port)) => !ip.is_empty() && port.parse::<u16>().is_ok(),
-        None => false,
-    };
-    if !is_ip_and_port {
-        return Err(format!("an RPC server must be written as ip:port, but it is '{rpc_server}'").into());
-    }
-    let did_not_answer = |error: io::Error| format!("the RPC server {rpc_server} did not answer: {error}");
-    let mut last_error = io::Error::other("the address was not found");
-    for address in rpc_server.to_socket_addrs().map_err(did_not_answer)? {
-        match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            Ok(_) => return Ok(()),
-            Err(error) => last_error = error,
-        }
-    }
-    Err(did_not_answer(last_error).into())
-}
-
-/// Return an error when the address is not an RPC server that answers now.
-fn check_it_speaks_rpc(program: &Path, rpc_server: &str, longest_wait: Duration) -> AppResult<()> {
-    // llama-server lists the devices, the RPC server's among them, and ends. An RPC server answers one program at a
-    // time: one that is busy, or anything that takes the connection and says nothing, would hold the load forever.
-    let mut listing = Command::new(program)
-        .args(["--rpc", rpc_server, "--list-devices"])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let Some(exit_status) = wait_at_most(&mut listing, longest_wait)? else {
-        listing.kill()?;
-        listing.wait()?;
-        let problem = format!("the RPC server {rpc_server} accepted the connection but did not answer");
-        return Err(format!("{problem}; it may be busy with another program").into());
-    };
-    if !exit_status.success() {
-        return Err(format!("{rpc_server} did not answer as an RPC server").into());
-    }
-    Ok(())
 }
 
 /// Wait for the child process to end, and return None when it is still running after the longest wait.
@@ -244,62 +220,84 @@ fn random_key() -> io::Result<String> {
     Ok(key)
 }
 
-/// Return the arguments that serve the model with every layer on the devices and the context fitted to them.
-fn server_arguments(model_path: &Path, rpc_servers: &[String], port: u16) -> Vec<String> {
-    let model_path = model_path.to_string_lossy().to_string();
-    let mut arguments = vec!["--model".to_string(), model_path, "--port".to_string(), port.to_string()];
-    for argument in [
+/// Return the arguments of the server: those of any task, and then those of this one.
+fn server_arguments(model_path: &Path, task: Task, port: u16) -> Vec<String> {
+    let of_any_task = [
         "--host 127.0.0.1",
-        // A single conversation: more slots would split the context among conversations that never come.
+        // One conversation, or one text at a time: more slots would split the context among others that never come.
         "--parallel 1",
-        "--n-gpu-layers all",
-        "--flash-attn on",
-        // The context grows up to what the devices have free, leaving 512 MiB on each, and never below 4096 tokens.
-        "--fit on",
-        "--fit-target 512",
-        "--fit-ctx 4096",
-        // The server tells how far it read after each batch, and a stop is seen only then: 512 tokens instead of
-        // 2048 make the stop take under a second while a long conversation is read, at the same speed.
-        "--batch-size 512",
         // The context already keeps what was read of the conversation; a copy in memory would only take room.
         "--cache-ram 0",
-        // The chat template of the .gguf writes the tools and reads the calls back, the same way for every model.
-        "--jinja",
         // Every line of the log starts with its time and its level, E for an error: a failed load is told by them.
         "--log-timestamps",
         "--log-prefix",
         "--no-webui",
-    ] {
+    ];
+    let model_path = model_path.to_string_lossy().to_string();
+    let mut arguments = vec!["--model".to_string(), model_path, "--port".to_string(), port.to_string()];
+    for argument in of_any_task.iter().chain(arguments_of(task)) {
         for word in argument.split(' ') {
             arguments.push(word.to_string());
         }
     }
-    if !rpc_servers.is_empty() {
-        arguments.extend(["--rpc".to_string(), rpc_servers.join(",")]);
-        // Mapping the file makes this machine reserve all of it, including the layers that run on the RPC servers.
-        arguments.extend(["--load-mode".to_string(), "none".to_string()]);
-    }
     arguments
 }
 
-/// Start the server as a child process that writes to the log of the session, and record who started it.
-pub(super) fn start_server(program: &Path, arguments: &[String], key: &str, folder: &Path) -> AppResult<LocalServer> {
+/// Return the arguments that only a server of that task gets.
+fn arguments_of(task: Task) -> &'static [&'static str] {
+    match task {
+        Task::Generation => &[
+            "--n-gpu-layers all",
+            "--flash-attn on",
+            // The context grows up to what the GPU has free, leaving 512 MiB, and never below 4096 tokens.
+            "--fit on",
+            "--fit-target 512",
+            "--fit-ctx 4096",
+            // The server tells how far it read after each batch, and a stop is seen only then: 512 tokens instead of
+            // 2048 make the stop take under a second while a long conversation is read, at the same speed.
+            "--batch-size 512",
+            // The chat template of the .gguf writes the tools and reads the calls back, the same way for every model.
+            "--jinja",
+        ],
+        Task::Embedding => &[
+            "--embeddings",
+            // On the processor: the model of the conversation has a context fitted to all that the GPU had free.
+            "--device none",
+            // One copy of the weights in memory: a second one, laid out for the processor, gains little on short texts.
+            "--no-repack",
+            // As much as many embedding models take, and enough for most of the texts searched.
+            "--ctx-size 512",
+        ],
+    }
+}
+
+/// Start the server as a child process that writes to the log of its task, and record who started it.
+fn start_server(program: &Path, folder: &Path, model_path: &Path, task: Task) -> AppResult<LocalServer> {
     let session_id = id();
-    let log_file = folder.join(format!("session-{session_id}.log"));
+    // One log for each task: the two servers run at the same time, and what broke one is looked for in its lines.
+    let log_file = match task {
+        Task::Generation => folder.join(format!("session-{session_id}-generation.log")),
+        Task::Embedding => folder.join(format!("session-{session_id}-embedding.log")),
+    };
     let log = OpenOptions::new().append(true).create(true).open(&log_file)?;
     let log_start = log.metadata()?.len();
+    let port = free_port()?;
+    let key = random_key()?;
     let process = Command::new(program)
-        .args(arguments)
+        .args(server_arguments(model_path, task, port))
         // The key goes in the environment, which other users of the machine cannot read, unlike the arguments.
-        // Nothing else of this session's environment goes, the key of OpenRouter included.
+        // Nothing else of this session's environment goes.
         .env_clear()
-        .env("LLAMA_API_KEY", key)
+        .env("LLAMA_API_KEY", &key)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
     let record = folder.join(format!("llama-server-{}.session", process.id()));
-    let server = LocalServer { process, log_file, log_start, record };
+    // While it reads a conversation the server sends its progress at every batch, so two minutes with nothing
+    // arriving means it hung; a server that ended closes the connection instead.
+    let client = HttpClient::new(port, &key, Duration::from_secs(120));
+    let server = LocalServer { process, client, log_file, log_start, record };
     fs::write(&server.record, session_id.to_string())?;
     Ok(server)
 }
@@ -327,11 +325,30 @@ fn tells_of_full_memory(log: &str) -> bool {
 }
 
 impl LocalServer {
+    /// Return a server whose requests go to that port, with a process of its own that only waits.
+    #[cfg(test)]
+    pub fn for_a_test(port: u16) -> LocalServer {
+        LocalServer {
+            process: Command::new("/bin/sleep").arg("60").spawn().unwrap(),
+            client: HttpClient::new(port, "the-key", Duration::from_secs(5)),
+            log_file: PathBuf::from("the-log"),
+            log_start: 0,
+            record: PathBuf::new(),
+        }
+    }
+
+    /// End the process without telling the session, as a crash does.
+    #[cfg(test)]
+    pub fn end_for_a_test(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+
     /// Ask the server every fifth of a second whether the model is loaded; an error when the server ends first.
-    fn wait_until_ready(&mut self, client: &HttpClient) -> AppResult<()> {
+    fn wait_until_ready(&mut self) -> AppResult<()> {
         while self.process.try_wait()?.is_none() {
-            // While the model loads the server answers 503 and, before that, nothing.
-            if client.get("/health").is_ok_and(|answer| answer.status() == 200) {
+            // While the model loads the server refuses the request and, before that, does not answer.
+            if self.client.get("/health").is_ok() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(200));
@@ -341,9 +358,18 @@ impl LocalServer {
         Err(format!("{what_happened} (the whole log is in {})", self.log_file.display()).into())
     }
 
-    /// Return why the server cannot reply any more, or None while it still can.
+    /// Ask the server how many tokens its context holds, which are never more than the model was trained with.
+    pub fn context_tokens(&self) -> AppResult<u64> {
+        let mut answer = self.client.get("/props")?;
+        match json_in(&mut answer)["default_generation_settings"]["n_ctx"].as_u64() {
+            Some(tokens) => Ok(tokens),
+            None => Err("llama-server did not tell the size of the context".into()),
+        }
+    }
+
+    /// Return why the server cannot answer any more, or None while it still can.
     pub fn what_broke(&mut self) -> Option<String> {
-        // On a Mac the server goes on running after this, and fails every reply that follows.
+        // On a Mac the server goes on running after this, and fails every request that follows.
         if self.log().is_ok_and(|log| tells_of_full_memory(&log)) {
             return Some("the GPU ran out of memory (close what else is using it)".to_string());
         }
@@ -365,7 +391,7 @@ impl LocalServer {
 }
 
 impl Drop for LocalServer {
-    /// End the server and wait for it, which frees what the model takes, here and on the RPC servers.
+    /// End the server and wait for it, which frees the memory the model takes.
     fn drop(&mut self) {
         signal(self.process.id().cast_signed(), Signal::TERM);
         let has_ended = matches!(wait_at_most(&mut self.process, TIME_TO_END_A_SERVER), Ok(Some(_)));

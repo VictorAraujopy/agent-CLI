@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use jiff::ZonedDateTime;
-use parking_lot::Mutex;
 use rusqlite::{Row, Transaction, named_params};
 
 use crate::AppResult;
@@ -40,21 +39,12 @@ pub struct TurnToIndex {
     pub messages: Vec<Message>,
 }
 
-/// The text of a turn that the search of earlier turns can bring back, and the vector it is found by.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SavedExcerpt {
-    pub conversation_id: i64,
-    pub turn: i64,
-    pub text: String,
-    pub vector: Vec<f32>,
-}
-
 /// The history of the conversations held in one file, and the conversation the turns of this session go to.
 pub struct History {
     database_file: PathBuf,
     working_folder: String,
     /// None until the first turn of the session is saved, or an earlier conversation is resumed.
-    conversation_id: Mutex<Option<i64>>,
+    conversation_id: Option<i64>,
 }
 
 impl History {
@@ -64,15 +54,19 @@ impl History {
         Ok(History {
             database_file: database_file.to_path_buf(),
             working_folder: with_links_followed(working_folder)?.to_string_lossy().to_string(),
-            conversation_id: Mutex::new(None),
+            conversation_id: None,
         })
     }
 
     /// Save a turn that ended, in the conversation of this session, which the first turn adds.
-    pub fn save_turn(&self, messages: &[Message], tool_results: &ToolResults, tokens_in_context: u64) -> AppResult<()> {
-        let mut conversation_of_the_session = self.conversation_id.lock();
+    pub fn save_turn(
+        &mut self,
+        messages: &[Message],
+        tool_results: &ToolResults,
+        tokens_in_context: u64,
+    ) -> AppResult<()> {
         let conversation_id = in_a_transaction(&self.database_file, |transaction| {
-            let conversation_id = match *conversation_of_the_session {
+            let conversation_id = match self.conversation_id {
                 Some(conversation_id) => conversation_id,
                 None => insert_conversation(transaction, &self.working_folder, &title_of(messages))?,
             };
@@ -84,7 +78,7 @@ impl History {
             Ok(conversation_id)
         })?;
         // Only after the turn is saved: a failed save leaves no conversation behind for the next turn to use.
-        *conversation_of_the_session = Some(conversation_id);
+        self.conversation_id = Some(conversation_id);
         Ok(())
     }
 
@@ -111,7 +105,7 @@ impl History {
     }
 
     /// Make the conversation the one the next turns go to, and return its turns.
-    pub fn resume(&self, conversation_id: i64) -> AppResult<Vec<SavedTurn>> {
+    pub fn resume(&mut self, conversation_id: i64) -> AppResult<Vec<SavedTurn>> {
         let turns = in_a_transaction(&self.database_file, |transaction| {
             let mut statement = transaction.prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY id")?;
             let mut rows = statement.query([conversation_id])?;
@@ -129,7 +123,7 @@ impl History {
             }
             Ok(turns)
         })?;
-        *self.conversation_id.lock() = Some(conversation_id);
+        self.conversation_id = Some(conversation_id);
         Ok(turns)
     }
 
@@ -157,17 +151,20 @@ impl History {
         })
     }
 
-    /// Keep the excerpt of each turn with the vector the embedding model made of it.
-    pub fn save_excerpts(&self, embedding_model: &str, excerpts: &[SavedExcerpt]) -> AppResult<()> {
+    /// Keep the excerpt of the turn with the vector the embedding model made of it.
+    pub fn save_excerpt(
+        &self,
+        embedding_model: &str,
+        turn: &TurnToIndex,
+        excerpt: &str,
+        vector: &[f32],
+    ) -> AppResult<()> {
         // OR IGNORE: two sessions open in the same folder can index the same turn at the same time.
         let query = "INSERT OR IGNORE INTO excerpts (conversation_id, turn, embedding_model, text, vector)
              VALUES (?, ?, ?, ?, ?)";
         in_a_transaction(&self.database_file, |transaction| {
-            for excerpt in excerpts {
-                let vector = bytes_of(&excerpt.vector);
-                let row = (excerpt.conversation_id, excerpt.turn, embedding_model, &excerpt.text, vector);
-                transaction.execute(query, row)?;
-            }
+            let row = (turn.conversation_id, turn.turn, embedding_model, excerpt, bytes_of(vector));
+            transaction.execute(query, row)?;
             Ok(())
         })
     }
@@ -188,16 +185,15 @@ impl History {
              WHERE working_folder = :working_folder AND embedding_model = :embedding_model
              AND NOT (conversation_id IS :conversation_id AND turn >= :first_turn_in_context))
              WHERE similarity > :minimum_similarity ORDER BY similarity DESC LIMIT :how_many";
-        let conversation_id = *self.conversation_id.lock();
         in_a_transaction(&self.database_file, |transaction| {
             load_vector_functions(transaction)?;
-            let last_turn = last_turn_of(transaction, conversation_id)?;
+            let last_turn = last_turn_of(transaction, self.conversation_id)?;
             let mut statement = transaction.prepare(query)?;
             let mut rows = statement.query(named_params! {
                 ":vector": bytes_of(vector),
                 ":working_folder": self.working_folder,
                 ":embedding_model": embedding_model,
-                ":conversation_id": conversation_id,
+                ":conversation_id": self.conversation_id,
                 ":first_turn_in_context": last_turn - turns_in_context.cast_signed() as i64 + 1,
                 ":minimum_similarity": minimum_similarity,
                 ":how_many": how_many,
@@ -371,7 +367,7 @@ mod tests {
     }
 
     /// Save a turn with no tool.
-    fn save(history: &History, question: &str) {
+    fn save(history: &mut History, question: &str) {
         history.save_turn(&exchange(question, "ok"), &ToolResults::new(), 10).unwrap();
     }
 
@@ -382,32 +378,25 @@ mod tests {
 
     /// Keep an excerpt of each turn with none, in order, with those texts and similarities to [1, 0].
     fn index(history: &History, excerpts: &[(&str, f32)]) {
-        let turns = history.turns_with_no_excerpt("author/embedding").unwrap();
+        let turns = history.turns_with_no_excerpt("a-model").unwrap();
         assert_eq!(turns.len(), excerpts.len());
-        let mut saved = Vec::new();
         for (turn, (text, cosine)) in turns.iter().zip(excerpts) {
-            saved.push(SavedExcerpt {
-                conversation_id: turn.conversation_id,
-                turn: turn.turn,
-                text: text.to_string(),
-                vector: at_similarity(*cosine),
-            });
+            history.save_excerpt("a-model", turn, text, &at_similarity(*cosine)).unwrap();
+            // Two sessions of the folder may index the same turn at once: the second one changes nothing.
+            history.save_excerpt("a-model", turn, "of the second", &at_similarity(1.0)).unwrap();
         }
-        history.save_excerpts("author/embedding", &saved).unwrap();
-        // Two sessions of the folder may index the same turn at once: the second one changes nothing.
-        history.save_excerpts("author/embedding", &saved).unwrap();
     }
 
     /// Return the excerpts above 0.6 of similarity to [1, 0].
     fn closest(history: &History, turns_in_context: usize, how_many: u32) -> Vec<String> {
-        history.excerpts_closest_to("author/embedding", &[1.0, 0.0], turns_in_context, 0.6, how_many).unwrap()
+        history.excerpts_closest_to("a-model", &[1.0, 0.0], turns_in_context, 0.6, how_many).unwrap()
     }
 
     /// Every message comes back as it was kept, and each tool result with what the screen showed.
     #[test]
     fn turns_come_back_as_they_were_kept() {
         let folder = tempfile::tempdir().unwrap();
-        let history = history_of(&folder, "project");
+        let mut history = history_of(&folder, "project");
         assert_eq!(history.conversations_in_folder().unwrap(), []);
         let (messages, tool_results) = turn_with_a_tool();
         history.save_turn(&messages, &tool_results, 120).unwrap();
@@ -440,11 +429,11 @@ mod tests {
     #[test]
     fn conversations_of_the_folder_are_listed_the_newest_first() {
         let folder = tempfile::tempdir().unwrap();
-        let first = history_of(&folder, "project");
-        save(&first, "first");
-        save(&history_of(&folder, "project"), "second");
-        save(&history_of(&folder, "other"), "elsewhere");
-        save(&first, "first again");
+        let mut first = history_of(&folder, "project");
+        save(&mut first, "first");
+        save(&mut history_of(&folder, "project"), "second");
+        save(&mut history_of(&folder, "other"), "elsewhere");
+        save(&mut first, "first again");
         let mut titles = Vec::new();
         for conversation in history_of(&folder, "project").conversations_in_folder().unwrap() {
             titles.push(conversation.title);
@@ -456,11 +445,11 @@ mod tests {
     #[test]
     fn turns_after_a_resume_go_to_the_conversation_resumed() {
         let folder = tempfile::tempdir().unwrap();
-        save(&history_of(&folder, "project"), "Hi");
-        let later = history_of(&folder, "project");
+        save(&mut history_of(&folder, "project"), "Hi");
+        let mut later = history_of(&folder, "project");
         let conversation = later.conversations_in_folder().unwrap().remove(0);
         later.resume(conversation.id).unwrap();
-        save(&later, "Again");
+        save(&mut later, "Again");
         assert_eq!(later.conversations_in_folder().unwrap().len(), 1);
         assert_eq!(later.resume(conversation.id).unwrap().len(), 2);
     }
@@ -469,59 +458,59 @@ mod tests {
     #[test]
     fn save_that_fails_leaves_no_conversation_for_the_next_turn() {
         let folder = tempfile::tempdir().unwrap();
-        let history = history_of(&folder, "project");
+        let mut history = history_of(&folder, "project");
         let file = folder.path().join("history.db");
         let run = |query: &str| Connection::open(&file).unwrap().execute_batch(query).unwrap();
         run("CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'no space left'); END");
         let error = history.save_turn(&exchange("Hi", "ok"), &ToolResults::new(), 10).unwrap_err();
         assert!(error.to_string().contains("no space left"));
         run("DROP TRIGGER full");
-        save(&history, "Hi");
+        save(&mut history, "Hi");
         assert_eq!(history.conversations_in_folder().unwrap().len(), 1);
-        assert_eq!(*history.conversation_id.lock(), Some(1));
+        assert_eq!(history.conversation_id, Some(1));
     }
 
     /// Each turn of the folder comes once, without its tool results, until that embedding model indexes it.
     #[test]
     fn turns_to_index_are_those_with_no_vector_of_the_model() {
         let folder = tempfile::tempdir().unwrap();
-        let history = history_of(&folder, "project");
+        let mut history = history_of(&folder, "project");
         let (mut messages, tool_results) = turn_with_a_tool();
         history.save_turn(&messages, &tool_results, 10).unwrap();
-        save(&history, "Thanks");
-        save(&history_of(&folder, "other"), "elsewhere");
-        let turns = history.turns_with_no_excerpt("author/embedding").unwrap();
+        save(&mut history, "Thanks");
+        save(&mut history_of(&folder, "other"), "elsewhere");
+        let turns = history.turns_with_no_excerpt("a-model").unwrap();
         messages.remove(2);
         assert_eq!((turns.len(), &turns[0].messages, turns[1].turn), (2, &messages, 2));
         index(&history, &[("one", 1.0), ("two", 1.0)]);
-        assert_eq!(history.turns_with_no_excerpt("author/embedding").unwrap(), []);
-        assert_eq!(history.turns_with_no_excerpt("another/embedding").unwrap().len(), 2);
+        assert_eq!(history.turns_with_no_excerpt("a-model").unwrap(), []);
+        assert_eq!(history.turns_with_no_excerpt("another-model").unwrap().len(), 2);
     }
 
     /// Only the closest come back, from the closest, only above the minimum and only of this folder and model.
     #[test]
     fn closest_excerpts_come_closest_first() {
         let folder = tempfile::tempdir().unwrap();
-        let history = history_of(&folder, "project");
+        let mut history = history_of(&folder, "project");
         for question in ["a", "b", "c", "d", "e"] {
-            save(&history, question);
+            save(&mut history, question);
         }
         index(&history, &[("at 0.7", 0.7), ("at 0.95", 0.95), ("at 0.59", 0.59), ("at 0.8", 0.8), ("at 0.61", 0.61)]);
         let session = history_of(&folder, "project");
         assert_eq!(closest(&session, 0, 3), ["at 0.95", "at 0.8", "at 0.7"]);
         assert_eq!(closest(&session, 0, 10), ["at 0.95", "at 0.8", "at 0.7", "at 0.61"]);
         assert_eq!(closest(&history_of(&folder, "other"), 0, 10), [""; 0]);
-        assert_eq!(session.excerpts_closest_to("another/embedding", &[1.0, 0.0], 0, 0.6, 9).unwrap(), [""; 0]);
+        assert_eq!(session.excerpts_closest_to("another-model", &[1.0, 0.0], 0, 0.6, 9).unwrap(), [""; 0]);
     }
 
     /// Of the conversation of the session, only the turns before those the model still reads come back.
     #[test]
     fn excerpts_of_the_turns_in_the_context_are_left_out() {
         let folder = tempfile::tempdir().unwrap();
-        save(&history_of(&folder, "project"), "earlier");
-        let session = history_of(&folder, "project");
+        save(&mut history_of(&folder, "project"), "earlier");
+        let mut session = history_of(&folder, "project");
         for question in ["one", "two", "three"] {
-            save(&session, question);
+            save(&mut session, question);
         }
         index(&session, &[("earlier", 0.7), ("one", 0.8), ("two", 0.9), ("three", 0.95)]);
         assert_eq!(closest(&session, 2, 10), ["one", "earlier"]);
@@ -541,7 +530,7 @@ mod tests {
         old.execute(conversation, [working_folder.to_str().unwrap()]).unwrap();
         let message = "INSERT INTO messages (conversation_id, turn, role, content) VALUES (1, 1, 'user', 'Hi')";
         old.execute(message, []).unwrap();
-        let turns = history_of(&folder, "project").turns_with_no_excerpt("author/embedding").unwrap();
+        let turns = history_of(&folder, "project").turns_with_no_excerpt("a-model").unwrap();
         assert_eq!(turns[0].messages, [Message::User("Hi".to_string())]);
     }
 }

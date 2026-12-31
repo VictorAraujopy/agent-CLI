@@ -5,7 +5,7 @@ use std::process::exit;
 
 const USAGE: &str = "usage: agentcli [-h] [-r]";
 const HELP: &str = "
-Terminal agent for GGUF or API models.
+Terminal agent for local GGUF models.
 
 options:
   -h, --help    show this help message and exit

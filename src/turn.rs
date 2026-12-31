@@ -1,8 +1,6 @@
 //! The steps of a turn, which main calls one after the other: the search of earlier turns, each reply of the model and
 //! the tools it asks for. Each step shows on the screen what it does.
 
-use std::sync::Arc;
-
 use crate::agent::conversation::Conversation;
 use crate::inference::model::{Model, ModelError, Reply, ToolCall};
 use crate::screen::background::{Happening, Screen};
@@ -21,7 +19,7 @@ pub fn recall_earlier_turns(conversation: &mut Conversation, screen: &Screen) {
             screen.notice(&format!("earlier turns recalled: {}", excerpts.len()), Tone::Muted);
             conversation.add_recalled(excerpts);
         }
-        // The search only adds to the turn, so no failure of it, of the network or of the history, ends the turn.
+        // The search only adds to the turn, so no failure of it, of its model or of the history, ends the turn.
         Err(error) => screen.notice(&format!("earlier turns not searched: {error}"), Tone::Warning),
     }
 }
@@ -29,7 +27,7 @@ pub fn recall_earlier_turns(conversation: &mut Conversation, screen: &Screen) {
 /// Return the next reply of the model, showing each piece as it is written. None ends the turn: the user stopped it
 /// between two replies, or the model could not reply, and then the conversation keeps why.
 pub fn generate_reply(
-    model: &Arc<dyn Model>,
+    model: &mut dyn Model,
     conversation: &mut Conversation,
     toolbox: &Toolbox,
     screen: &Screen,
@@ -53,7 +51,7 @@ pub fn generate_reply(
 
 /// Send the conversation to the model with the tools it may ask for, and return its reply.
 fn ask_the_model(
-    model: &Arc<dyn Model>,
+    model: &mut dyn Model,
     conversation: &Conversation,
     toolbox: &Toolbox,
     screen: &Screen,

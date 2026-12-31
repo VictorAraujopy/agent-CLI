@@ -21,7 +21,6 @@ dependencies = [
  "crossterm",
  "glob",
  "jiff",
- "parking_lot",
  "pulldown-cmark",
  "ratatui",
  "rusqlite",

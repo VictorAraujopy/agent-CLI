@@ -8,7 +8,7 @@ use crate::testing::exchange;
 /// Return a conversation with that system prompt and no turns, and the folder of its history.
 fn conversation(system_prompt: &str) -> (Conversation, TempDir) {
     let folder = tempfile::tempdir().unwrap();
-    let history = Arc::new(History::new(&folder.path().join("history.db"), folder.path()).unwrap());
+    let history = History::new(&folder.path().join("history.db"), folder.path()).unwrap();
     (Conversation::new(system_prompt.to_string(), history, None), folder)
 }
 

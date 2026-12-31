@@ -1,4 +1,4 @@
-//! The pieces of agent-CLI that main puts together: the settings, the models, the conversation, the tools, the history
+//! The pieces of agent-CLI that main puts together: the settings, the model, the conversation, the tools, the history
 //! and the screen.
 
 pub mod agent;

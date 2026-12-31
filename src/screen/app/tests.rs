@@ -12,7 +12,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::testing::{ScriptedModel, call};
+use crate::testing::call;
 use crate::tools::toolbox::Toolbox;
 
 mod commands;
@@ -33,20 +33,15 @@ struct Session {
 impl Session {
     /// Open the screen as it is before main tells it anything.
     fn opened() -> Session {
-        let catalog = Catalog::new(vec![
-            ("a-model".to_string(), Box::new(|| Ok(Arc::new(ScriptedModel::saying(&[]))))),
-            ("author/other".to_string(), Box::new(|| Err("the server did not answer".into()))),
-        ]);
         let (send_message, messages) = channel();
         let stop_requested = StopFlag::default();
-        let app = App::new(Arc::new(catalog), stop_requested.clone(), send_message, channel().1).unwrap();
+        let app = App::new(stop_requested.clone(), send_message, channel().1).unwrap();
         Session { app, terminal: Terminal::new(TestBackend::new(100, 40)).unwrap(), messages, stop_requested }
     }
 
     /// Open the screen with a model loaded, where the user can type.
     fn ready() -> Session {
         let mut session = Session::opened();
-        session.app.catalog.open("a-model").unwrap();
         session.tell(Happening::ModelLoaded { name: "a-model".to_string(), context_tokens: 1000 });
         session.tell(Happening::WaitingForMessage);
         session

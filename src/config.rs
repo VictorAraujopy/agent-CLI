@@ -12,14 +12,11 @@ use crate::paths::with_home_expanded;
 /// The variables read, each value by its name.
 pub type Variables = HashMap<String, String>;
 
-/// What the user configured. It has no Debug, so that the key is never printed by accident.
+/// What the user configured.
 pub struct Settings {
-    pub model_path: Option<PathBuf>,
-    pub rpc_servers: Vec<String>,
-    pub api_key: Option<String>,
-    pub api_models: Vec<String>,
+    pub model_path: PathBuf,
+    pub embedding_model_path: Option<PathBuf>,
     pub system_prompt_path: Option<PathBuf>,
-    pub embedding_model: Option<String>,
 }
 
 /// Return the folder of the project, where the .env is and where a relative path of the settings starts.
@@ -82,104 +79,58 @@ fn environment() -> Variables {
     variables
 }
 
-/// Return a variable without the spaces around it, or None when it is empty or missing.
-fn text_or_none(variables: &Variables, name: &str) -> Option<String> {
-    let value = variables.get(name)?.trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some(value.to_string())
-}
-
-/// Return a variable as a path, or None when it is empty or missing.
+/// Return a variable as a path, or None when it is blank or missing.
 fn path_or_none(variables: &Variables, name: &str) -> AppResult<Option<PathBuf>> {
-    let Some(value) = text_or_none(variables, name) else {
-        return Ok(None);
+    let path_written = match variables.get(name) {
+        Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => return Ok(None),
     };
-    let path = with_home_expanded(&value).map_err(|error| format!("{name}: {error}"))?;
+    let path = with_home_expanded(path_written).map_err(|error| format!("{name}: {error}"))?;
     Ok(Some(project_folder().join(path)))
 }
 
-/// Return the items of a variable that separates them by commas, without spaces and without empty items.
-fn items_of(variables: &Variables, name: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    if let Some(value) = variables.get(name) {
-        for item in value.split(',') {
-            if !item.trim().is_empty() {
-                items.push(item.trim().to_string());
-            }
-        }
-    }
-    items
-}
-
-/// Build the settings from the variables, giving each value its type.
+/// Build the settings from the variables, giving each value its type. Without a model there is no session.
 pub fn build_settings(variables: &Variables) -> AppResult<Settings> {
+    let Some(model_path) = path_or_none(variables, "AGENT_CLI_MODEL_PATH")? else {
+        return Err("no model configured. Set AGENT_CLI_MODEL_PATH in the .env file.".into());
+    };
     Ok(Settings {
-        model_path: path_or_none(variables, "AGENT_CLI_MODEL_PATH")?,
-        rpc_servers: items_of(variables, "AGENT_CLI_RPC_SERVERS"),
-        api_key: text_or_none(variables, "AGENT_CLI_API_KEY"),
-        api_models: items_of(variables, "AGENT_CLI_API_MODELS"),
+        model_path,
+        embedding_model_path: path_or_none(variables, "AGENT_CLI_EMBEDDING_MODEL_PATH")?,
         system_prompt_path: path_or_none(variables, "AGENT_CLI_SYSTEM_PROMPT_PATH")?,
-        embedding_model: text_or_none(variables, "AGENT_CLI_EMBEDDING_MODEL"),
     })
 }
 
-/// Read the .env file of the project folder and the environment, and return the settings, which have a model to open.
+/// Read the .env file of the project folder and the environment, and return the settings.
 pub fn load_settings() -> AppResult<Settings> {
     let env_file = project_folder().join(".env");
-    let settings = build_settings(&read_variables(&env_file, environment())?)?;
-    check_models_configured(&settings)?;
-    Ok(settings)
-}
-
-/// Return an error when the settings give the session no model it can open.
-fn check_models_configured(settings: &Settings) -> AppResult<()> {
-    if !settings.api_models.is_empty() && settings.api_key.is_none() {
-        return Err("API models are configured without a key. Set AGENT_CLI_API_KEY in the .env file.".into());
-    }
-    if settings.embedding_model.is_some() && settings.api_key.is_none() {
-        return Err("an embedding model is configured without a key. Set AGENT_CLI_API_KEY in .env.".into());
-    }
-    if settings.model_path.is_none() && settings.api_models.is_empty() {
-        return Err("no model configured. Set AGENT_CLI_MODEL_PATH or AGENT_CLI_API_MODELS in .env.".into());
-    }
-    Ok(())
+    build_settings(&read_variables(&env_file, environment())?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Return the settings that those variables give.
-    fn settings_of(variables: &[(&str, &str)]) -> Settings {
+    /// Return the settings that those variables give, or why they give none.
+    fn settings_of(variables: &[(&str, &str)]) -> Result<Settings, String> {
         let mut all = Variables::new();
         for (name, value) in variables {
             all.insert(name.to_string(), value.to_string());
         }
-        build_settings(&all).unwrap()
+        build_settings(&all).map_err(|error| error.to_string())
     }
 
-    /// Return why the settings give the session no model, if they do.
-    fn problem_of(variables: &[(&str, &str)]) -> Option<String> {
-        check_models_configured(&settings_of(variables)).err().map(|error| error.to_string())
-    }
-
-    /// A variable that is missing or blank configures nothing.
+    /// The model is the only variable a session needs, and a blank one counts as missing.
     #[test]
-    fn missing_or_blank_variables_configure_nothing() {
-        let blank = [
-            ("AGENT_CLI_MODEL_PATH", "   "),
-            ("AGENT_CLI_API_KEY", " "),
-            ("AGENT_CLI_API_MODELS", " , "),
-            ("AGENT_CLI_EMBEDDING_MODEL", "  "),
-        ];
-        for settings in [settings_of(&[]), settings_of(&blank)] {
-            assert_eq!(settings.model_path, None);
-            assert_eq!(settings.api_key, None);
-            assert_eq!(settings.system_prompt_path, None);
-            assert_eq!(settings.embedding_model, None);
-            assert!(settings.rpc_servers.is_empty() && settings.api_models.is_empty());
+    fn only_the_model_is_needed() {
+        for variables in [vec![], vec![("AGENT_CLI_MODEL_PATH", "   ")]] {
+            let problem = settings_of(&variables).err().unwrap();
+            assert_eq!(problem, "no model configured. Set AGENT_CLI_MODEL_PATH in the .env file.");
+        }
+        let blank = [("AGENT_CLI_EMBEDDING_MODEL_PATH", " "), ("AGENT_CLI_SYSTEM_PROMPT_PATH", "")];
+        for others in [&[][..], &blank[..]] {
+            let settings = settings_of(&[&[("AGENT_CLI_MODEL_PATH", "model.gguf")], others].concat()).unwrap();
+            assert_eq!((settings.embedding_model_path, settings.system_prompt_path), (None, None));
         }
     }
 
@@ -189,16 +140,10 @@ mod tests {
         let settings = settings_of(&[
             ("AGENT_CLI_MODEL_PATH", " ~/models/small.gguf "),
             ("AGENT_CLI_SYSTEM_PROMPT_PATH", "storage/prompt.md"),
-        ]);
-        assert_eq!(settings.model_path, Some(env::home_dir().unwrap().join("models/small.gguf")));
+        ])
+        .unwrap();
+        assert_eq!(settings.model_path, env::home_dir().unwrap().join("models/small.gguf"));
         assert_eq!(settings.system_prompt_path, Some(project_folder().join("storage/prompt.md")));
-    }
-
-    /// A list loses the spaces around each item and the empty items.
-    #[test]
-    fn lists_are_split_on_commas() {
-        let settings = settings_of(&[("AGENT_CLI_RPC_SERVERS", "10.0.0.2:50052, 10.0.0.3:50052,")]);
-        assert_eq!(settings.rpc_servers, ["10.0.0.2:50052", "10.0.0.3:50052"]);
     }
 
     /// A line of the file sets a variable, with or without quotes, spaces, export and a comment.
@@ -219,12 +164,12 @@ mod tests {
     fn environment_replaces_the_env_file_which_may_be_missing() {
         let folder = tempfile::tempdir().unwrap();
         let env_file = folder.path().join(".env");
-        let environment = Variables::from([("AGENT_CLI_RPC_SERVERS".to_string(), String::new())]);
+        let environment = Variables::from([("AGENT_CLI_EMBEDDING_MODEL_PATH".to_string(), String::new())]);
         assert_eq!(read_variables(&env_file, environment.clone()).unwrap(), environment);
-        fs::write(&env_file, "AGENT_CLI_RPC_SERVERS=10.0.0.9:1\nAGENT_CLI_API_MODELS=one,two\n").unwrap();
+        fs::write(&env_file, "AGENT_CLI_EMBEDDING_MODEL_PATH=a.gguf\nAGENT_CLI_MODEL_PATH=b.gguf\n").unwrap();
         let variables = read_variables(&env_file, environment).unwrap();
-        assert_eq!(variables["AGENT_CLI_RPC_SERVERS"], "");
-        assert_eq!(variables["AGENT_CLI_API_MODELS"], "one,two");
+        assert_eq!(variables["AGENT_CLI_EMBEDDING_MODEL_PATH"], "");
+        assert_eq!(variables["AGENT_CLI_MODEL_PATH"], "b.gguf");
     }
 
     /// The .env is the one of the project folder, whatever folder the program is called from.
@@ -234,15 +179,11 @@ mod tests {
         assert!(project_folder().join("Cargo.toml").is_file());
     }
 
-    /// The error of a wrong value names its variable and carries no other one, such as the key.
+    /// The error of a wrong path names the variable to correct.
     #[test]
-    fn error_of_a_wrong_path_carries_no_other_variable() {
-        let variables = Variables::from([
-            ("AGENT_CLI_API_KEY".to_string(), "secret-value".to_string()),
-            ("AGENT_CLI_MODEL_PATH".to_string(), "~someone/model.gguf".to_string()),
-        ]);
-        let error = build_settings(&variables).err().unwrap().to_string();
-        assert!(error.contains("AGENT_CLI_MODEL_PATH") && !error.contains("secret-value"), "{error}");
+    fn error_of_a_wrong_path_names_its_variable() {
+        let problem = settings_of(&[("AGENT_CLI_MODEL_PATH", "~someone/model.gguf")]).err().unwrap();
+        assert_eq!(problem, "AGENT_CLI_MODEL_PATH: only ~ alone or ~/ stand for a home folder");
     }
 
     /// The example file and the code name the same variables: none unread, none missing.
@@ -250,32 +191,13 @@ mod tests {
     fn every_variable_of_the_env_example_reaches_the_settings() {
         let example = fs::read_to_string(project_folder().join(".env.example")).unwrap();
         let mut variables = variables_in(&example);
-        variables.values_mut().for_each(|value| *value = "12345".to_string());
+        for (name, value) in &mut variables {
+            *value = name.to_lowercase();
+        }
         let settings = build_settings(&variables).unwrap();
-        assert_eq!(variables.len(), 6);
-        assert_eq!(settings.model_path, Some(project_folder().join("12345")));
-        assert_eq!(settings.system_prompt_path, Some(project_folder().join("12345")));
-        assert_eq!((settings.api_key.unwrap(), settings.embedding_model.unwrap()), ("12345".into(), "12345".into()));
-        assert_eq!((settings.rpc_servers, settings.api_models), (vec!["12345".into()], vec!["12345".into()]));
-    }
-
-    /// A session needs a model it can open, and a key for whatever goes to OpenRouter.
-    #[test]
-    fn settings_that_open_no_model_are_refused() {
-        let local = ("AGENT_CLI_MODEL_PATH", "model.gguf");
-        let api = ("AGENT_CLI_API_MODELS", "author/model");
-        let embedding = ("AGENT_CLI_EMBEDDING_MODEL", "author/embedding");
-        let key = ("AGENT_CLI_API_KEY", "the-key");
-        for (variables, problem) in [
-            (vec![], "no model configured"),
-            (vec![api], "API models are configured without a key"),
-            (vec![local, api], "API models are configured without a key"),
-            (vec![local, embedding], "an embedding model is configured without a key"),
-        ] {
-            assert!(problem_of(&variables).unwrap().starts_with(problem), "{variables:?}");
-        }
-        for variables in [vec![local], vec![key, api], vec![local, key, embedding]] {
-            assert_eq!(problem_of(&variables), None, "{variables:?}");
-        }
+        assert_eq!(variables.len(), 3);
+        assert_eq!(settings.model_path, project_folder().join("agent_cli_model_path"));
+        assert_eq!(settings.embedding_model_path, Some(project_folder().join("agent_cli_embedding_model_path")));
+        assert_eq!(settings.system_prompt_path, Some(project_folder().join("agent_cli_system_prompt_path")));
     }
 }

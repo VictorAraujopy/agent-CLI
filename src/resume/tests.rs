@@ -1,7 +1,6 @@
 //! Tests for the start with -r: what comes back of the conversation chosen, to the model and to the screen.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread::{self, JoinHandle};
 
@@ -35,8 +34,8 @@ fn folder_with_a_past() -> TempDir {
 }
 
 /// Return the history of the folder, kept inside it.
-fn history_of(folder: &TempDir) -> Arc<History> {
-    Arc::new(History::new(&folder.path().join("history.db"), folder.path()).unwrap())
+fn history_of(folder: &TempDir) -> History {
+    History::new(&folder.path().join("history.db"), folder.path()).unwrap()
 }
 
 /// Start a user who chooses the conversation of that number in the list, or none, and gives the screen back.

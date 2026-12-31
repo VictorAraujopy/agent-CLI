@@ -2,7 +2,7 @@
 name = "agent-cli"
 version = "0.1.0"
 edition = "2024"
-description = "Terminal agent for GGUF or API models."
+description = "Terminal agent for local GGUF models."
 
 [[bin]]
 name = "agentcli"
@@ -13,7 +13,6 @@ path = "src/main.rs"
 crossterm = { version = "0.29", default-features = false, features = ["osc52"] }
 glob = "0.3"
 jiff = "1"
-parking_lot = "0.12"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
@@ -24,11 +23,14 @@ syntect = { version = "5", default-features = false, features = ["parsing", "reg
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
-ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
+# With no TLS on purpose: the program only talks to the llama-server of this machine.
+ureq = { version = "3.6", default-features = false, features = ["json"] }
 
 [dev-dependencies]
 sha2 = "0.10"
 tempfile = "3"
+# Only the tests reach the internet, to download the small model they load.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 # Two functions need unsafe code, each with the reason beside it; anywhere else it does not compile.
 [lints.rust]

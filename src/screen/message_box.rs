@@ -11,11 +11,11 @@ use ratatui::widgets::{Block, BorderType, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::commands::is_command;
+use crate::commands::{COMMANDS, is_command};
 use crate::screen::rows::{Piece, Row};
 use crate::screen::theme;
 
-/// The line being typed, where the user is in it, and what completes it.
+/// The line being typed, and where the user is in it.
 pub struct MessageBox {
     /// What was typed, one element for each character as the user sees it, which may be made of several.
     characters: Vec<String>,
@@ -25,8 +25,6 @@ pub struct MessageBox {
     selection_start: usize,
     /// The first column in view, when the text is longer than the box.
     first_column: usize,
-    /// The commands that complete what is typed.
-    pub completions: Vec<String>,
     /// When the user last did something in the box: the cursor blinks from then on.
     last_used: Instant,
     /// Where the box was drawn last, and the text in it.
@@ -42,7 +40,6 @@ impl MessageBox {
             cursor: 0,
             selection_start: 0,
             first_column: 0,
-            completions: Vec::new(),
             last_used: Instant::now(),
             area: Rect::default(),
             text_area: Rect::default(),
@@ -146,7 +143,7 @@ impl MessageBox {
         } else if !selected.is_empty() {
             self.move_to(selected.end, false);
         } else if let Some(suggestion) = self.suggestion() {
-            self.insert(&suggestion);
+            self.insert(suggestion);
         } else {
             self.move_to(self.cursor + 1, false);
         }
@@ -190,16 +187,16 @@ impl MessageBox {
     }
 
     /// Return what is missing for the text to be the first command that starts with it, when the cursor is at its end.
-    fn suggestion(&self) -> Option<String> {
+    fn suggestion(&self) -> Option<&'static str> {
         let typed = self.text();
         if typed.is_empty() || self.cursor < self.characters.len() {
             return None;
         }
-        for completion in &self.completions {
-            if let Some(rest) = completion.strip_prefix(&typed)
+        for command in COMMANDS {
+            if let Some(rest) = command.strip_prefix(&typed)
                 && !rest.is_empty()
             {
-                return Some(rest.to_string());
+                return Some(rest);
             }
         }
         None
@@ -287,7 +284,7 @@ impl MessageBox {
             pieces.push(Piece::new(character, style));
         }
         if let Some(suggestion) = self.suggestion() {
-            pieces.push(Piece::new(&suggestion, Style::new().fg(theme::PLACEHOLDER)));
+            pieces.push(Piece::new(suggestion, Style::new().fg(theme::PLACEHOLDER)));
         }
         pieces
     }
@@ -374,12 +371,11 @@ mod tests {
     /// The first command that starts with what was typed is suggested, and the right arrow takes it.
     #[test]
     fn command_is_completed_by_the_right_arrow() {
-        let mut message_box = message_box("/m|");
-        message_box.completions = vec!["/think".to_string(), "/model".to_string(), "/model 1".to_string()];
-        assert_eq!(message_box.suggestion().unwrap(), "odel");
+        let mut message_box = message_box("/t|");
+        assert_eq!(message_box.suggestion(), Some("hink"));
         message_box.press(KeyEvent::from(KeyCode::Right));
-        assert_eq!(marked(&message_box), "/model|");
-        assert_eq!(message_box.suggestion().unwrap(), " 1");
+        assert_eq!(marked(&message_box), "/think|");
+        assert_eq!(message_box.suggestion(), Some(" on"));
         message_box.press(KeyEvent::from(KeyCode::Left));
         assert_eq!(message_box.suggestion(), None);
     }

@@ -4,7 +4,6 @@
 use std::env;
 use std::mem;
 use std::process::exit;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -15,9 +14,9 @@ use ratatui::style::Style;
 
 use crate::AppResult;
 use crate::agent::conversation::TurnEnd;
-use crate::commands::{completions, is_command};
+use crate::commands::is_command;
 use crate::history::queries::SavedConversation;
-use crate::inference::catalog::Catalog;
+use crate::inference::loader::ask_the_servers_to_end;
 use crate::paths::home_folder;
 use crate::screen::app::mouse::Held;
 use crate::screen::background::Happening;
@@ -38,8 +37,6 @@ mod tests;
 
 /// The session on the screen.
 pub struct App {
-    /// The models the commands can choose, for the message box to suggest them.
-    catalog: Arc<Catalog>,
     stop_requested: StopFlag,
     /// Where the messages of the user go to main. They end with the app, which tells main that the user quit.
     messages: Sender<String>,
@@ -74,7 +71,7 @@ enum Activity {
     Generating,
     /// Main waits for the answer, which goes through what is held here.
     WaitingForPermission(Sender<bool>),
-    /// The user asked to close while a model loads, which cannot be stopped.
+    /// The user asked to close while a model loads, and main only sees it once the load ends.
     Closing,
     /// The user asked to close during a turn, which has to be saved first.
     ClosingAfterTheTurn,
@@ -113,15 +110,9 @@ impl Activity {
 
 impl App {
     /// Return the screen of a session that starts: main tells it the rest, and gets the messages of the user from it.
-    pub fn new(
-        catalog: Arc<Catalog>,
-        stop_requested: StopFlag,
-        messages: Sender<String>,
-        happenings: Receiver<Happening>,
-    ) -> AppResult<App> {
+    pub fn new(stop_requested: StopFlag, messages: Sender<String>, happenings: Receiver<Happening>) -> AppResult<App> {
         let banner = Banner::new(&env::current_dir()?, &home_folder()?);
         Ok(App {
-            catalog,
             stop_requested,
             messages,
             happenings,
@@ -155,8 +146,10 @@ impl App {
                     Errand::OpenInTheBrowser(address) => open_in_the_browser(&address),
                     Errand::LeaveNow => {
                         drop(terminal);
-                        // Main would close the model, but it is still busy with what the user does not wait for.
-                        self.catalog.close();
+                        // Main ends the servers when it leaves, but it is busy with what the user does not wait for.
+                        if let Err(error) = ask_the_servers_to_end() {
+                            eprintln!("llama-server may still be running: {error}");
+                        }
                         exit(0);
                     }
                 }
@@ -399,13 +392,12 @@ impl App {
         }
     }
 
-    /// Show the name and the context of the model that was loaded.
+    /// Show the name and the context of the model that was loaded, also in a line of its own when it was loaded again.
     fn use_model(&mut self, name: String, context_tokens: u64) {
-        let replaced = self.view.banner.model_name.replace(name.clone());
+        let loaded_before = self.view.banner.model_name.replace(name.clone());
         self.view.banner.context_tokens = Some(context_tokens);
         self.show_context_in_use();
-        self.message_box.completions = completions(&self.catalog);
-        if replaced.is_some() {
+        if loaded_before.is_some() {
             self.notice(&format!("model: {name}   context: {context_tokens} tokens"), Tone::Muted);
         }
     }

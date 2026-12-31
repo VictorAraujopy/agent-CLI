@@ -1,4 +1,4 @@
-//! What every model offers the conversation, local or through an API, and the messages that go between them.
+//! What the conversation asks of a model, and the messages that go between them.
 
 use std::error::Error;
 use std::fmt;
@@ -48,12 +48,12 @@ pub enum ModelError {
     Failed(String),
 }
 
-/// A model the conversation talks to, without knowing whether it runs here or through an API.
-pub trait Model: Send + Sync {
+/// A model the conversation talks to: the local one or, in the tests, one whose replies are written beforehand.
+pub trait Model {
     /// Reply to the conversation, handing over each piece of text as it is written, thinking first. A stop ends the
     /// reply with no error; a conversation that does not fit is an error before any piece.
     fn reply(
-        &self,
+        &mut self,
         messages: &[Message],
         tools: &[Value],
         stop_requested: &StopFlag,
@@ -62,18 +62,6 @@ pub trait Model: Send + Sync {
 
     /// Return how many tokens the conversation may take: the size of the model's context.
     fn context_limit(&self) -> u64;
-
-    /// Return the choices this model has for how much it thinks before it answers.
-    fn thinking_options(&self) -> &'static [&'static str];
-
-    /// Return the choice in use, one of the thinking options.
-    fn thinking(&self) -> String;
-
-    /// Choose how much the model thinks before the replies that follow: one of its thinking options.
-    fn set_thinking(&self, option: &str);
-
-    /// Free what the model holds. After this every reply is an error, and closing again does nothing.
-    fn close(&self);
 }
 
 impl Message {

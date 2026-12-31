@@ -1,12 +1,12 @@
 //! Tests for the loading: the arguments of llama-server, its start and stop, and the servers left behind.
 
-use std::io::Write;
 use std::os::unix::fs::symlink;
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
-use crate::testing::small_model_file;
+use crate::testing::{Answer, FakeServer, small_model_file};
 
 /// What the real llama-server writes when the file is not a model: the cause first, then the errors it caused.
 const LOG_OF_A_LOAD_THAT_FAILED: &str = "echo '0.00.000.064 I srv  llama_server: initializing ...'
@@ -35,8 +35,8 @@ impl FakeLlama {
     }
 
     /// Return why the load fails.
-    fn problem(&self, model: &Path, rpc_servers: &[String]) -> String {
-        load_model_with(&self.program, &self.logs, model, rpc_servers).err().unwrap().to_string()
+    fn problem(&self, model: &Path) -> String {
+        load_model_with(&self.program, &self.logs, model, Task::Generation).err().unwrap().to_string()
     }
 }
 
@@ -81,66 +81,42 @@ fn llama_server_is_looked_for_on_the_path() {
     assert!(error.contains("install llama.cpp"), "{error}");
 }
 
-/// One slot, every layer on the GPU, the context fitted to the free memory, tools, no web page, only this machine.
+/// Both servers answer one request at a time, only on this machine. The one of the conversation gets every layer on the
+/// GPU and the context that fits in it, and the one of the embeddings stays off the GPU.
 #[test]
-fn arguments_serve_the_model_alone_or_split() {
-    let alone = "--model model.gguf --port 8080 --host 127.0.0.1 --parallel 1 --n-gpu-layers all --flash-attn on \
-         --fit on --fit-target 512 --fit-ctx 4096 --batch-size 512 --cache-ram 0 --jinja --log-timestamps \
+fn arguments_are_those_of_the_task() {
+    let arguments = |task: Task| server_arguments(Path::new("a model.gguf"), task, 8080).join(" ");
+    let of_any_task = "--model a model.gguf --port 8080 --host 127.0.0.1 --parallel 1 --cache-ram 0 --log-timestamps \
          --log-prefix --no-webui";
-    assert_eq!(server_arguments(Path::new("model.gguf"), &[], 8080).join(" "), alone);
-    let rpc_servers = ["10.0.0.2:50052".to_string(), "10.0.0.3:50052".to_string()];
-    let split = server_arguments(Path::new("a model.gguf"), &rpc_servers, 8080);
-    assert_eq!(split[1], "a model.gguf");
-    assert_eq!(split[split.len() - 4..], ["--rpc", "10.0.0.2:50052,10.0.0.3:50052", "--load-mode", "none"]);
+    let of_the_generation = "--n-gpu-layers all --flash-attn on --fit on --fit-target 512 --fit-ctx 4096 \
+         --batch-size 512 --jinja";
+    assert_eq!(arguments(Task::Generation), format!("{of_any_task} {of_the_generation}"));
+    let of_the_embedding = "--embeddings --device none --no-repack --ctx-size 512";
+    assert_eq!(arguments(Task::Embedding), format!("{of_any_task} {of_the_embedding}"));
+    assert_eq!(server_arguments(Path::new("a model.gguf"), Task::Embedding, 8080)[1], "a model.gguf");
 }
 
-/// A missing model or an RPC server that does not answer fails the load before llama-server runs.
+/// A missing model fails the load before llama-server runs.
 #[test]
-fn load_is_checked_before_the_server_starts() {
+fn model_is_looked_for_before_the_server_starts() {
     let fake = FakeLlama::running("touch it-ran; exit 1");
     let missing = fake.folder.path().join("missing.gguf");
-    assert!(fake.problem(&missing, &[]).ends_with("missing.gguf does not exist"));
-    let closed = format!("127.0.0.1:{}", free_port().unwrap());
-    let did_not_answer = format!("the RPC server {closed} did not answer: ");
-    assert!(fake.problem(&fake.model, &[closed]).starts_with(&did_not_answer));
-    let problem = fake.problem(&fake.model, &["10.0.0.2".to_string()]);
-    assert_eq!(problem, "an RPC server must be written as ip:port, but it is '10.0.0.2'");
+    assert!(fake.problem(&missing).ends_with("missing.gguf does not exist"));
     assert!(!fake.folder.path().join("it-ran").exists());
-}
-
-/// The real llama-server waits forever on an address that says nothing: the check gives up, and names it.
-#[test]
-fn address_that_is_no_rpc_server_is_named() {
-    let silent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = silent.local_addr().unwrap().to_string();
-    let a_second = Duration::from_secs(1);
-    let error = check_it_speaks_rpc(&real_llama_server(), &address, a_second).unwrap_err().to_string();
-    assert!(error.starts_with(&format!("the RPC server {address} accepted the connection but did not answer")));
-
-    let talkative = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = talkative.local_addr().unwrap().to_string();
-    thread::spawn(move || {
-        for connection in talkative.incoming() {
-            // The other side hangs up as soon as it sees that this is not RPC.
-            let _ = connection.unwrap().write_all(&b"HTTP/1.1 400 Bad Request\r\n\r\n".repeat(4));
-        }
-    });
-    let error = check_it_speaks_rpc(&real_llama_server(), &address, Duration::from_secs(15)).unwrap_err();
-    assert_eq!(error.to_string(), format!("{address} did not answer as an RPC server"));
 }
 
 /// The reason is the first error of this load, not of an earlier one of the session, or else the last line.
 #[test]
 fn load_that_fails_says_the_first_error_of_the_log() {
     let fake = FakeLlama::running(LOG_OF_A_LOAD_THAT_FAILED);
-    let log = fake.logs.join(format!("session-{}.log", id()));
+    let log = fake.logs.join(format!("session-{}-generation.log", id()));
     fs::write(&log, "0.00.010.000 E llama_model_load: an error of the model loaded before\n").unwrap();
-    let problem = fake.problem(&fake.model, &[]);
+    let problem = fake.problem(&fake.model);
     let cause = "llama-server ended before the model was loaded: gguf_init_from_reader: invalid magic characters";
     assert!(problem.starts_with(cause) && problem.ends_with(&format!("{})", log.display())), "{problem}");
     assert_eq!(fs::read_dir(&fake.logs).unwrap().count(), 1, "the record goes with the server");
     let fake = FakeLlama::running("echo loading; echo out of memory; exit 1");
-    assert!(fake.problem(&fake.model, &[]).contains("loaded: out of memory (the whole log"));
+    assert!(fake.problem(&fake.model).contains("loaded: out of memory (the whole log"));
 }
 
 /// Return why the server broke, waiting at most that long for it to break.
@@ -157,7 +133,7 @@ fn why_it_breaks(server: &mut LocalServer, longest_wait: Duration) -> Option<Str
 fn server_that_broke_says_why() {
     let start = |script: &str| {
         let fake = FakeLlama::running(script);
-        (start_server(&fake.program, &[], "the-key", &fake.logs).unwrap(), fake)
+        (start_server(&fake.program, &fake.logs, &fake.model, Task::Generation).unwrap(), fake)
     };
     let (mut waiting, _fake) = start("echo ready; exec /bin/sleep 60");
     assert_eq!(why_it_breaks(&mut waiting, Duration::from_millis(300)), None);
@@ -171,11 +147,24 @@ fn server_that_broke_says_why() {
     assert_eq!(reason, format!("llama-server ended by itself (its log is in {})", ended.log_file.display()));
 }
 
+/// The context is the one the server created, and not the one the model was trained with. An answer with none is an
+/// error.
+#[test]
+fn context_is_the_one_the_server_created() {
+    let context_told_by = |answer: &Value| {
+        let server = FakeServer::giving(vec![Answer::json(answer)]);
+        LocalServer::for_a_test(server.port).context_tokens().map_err(|error| error.to_string())
+    };
+    let answer = json!({"default_generation_settings": {"n_ctx": 4096}, "n_ctx_train": 8192});
+    assert_eq!(context_told_by(&answer), Ok(4096));
+    assert_eq!(context_told_by(&json!({})), Err("llama-server did not tell the size of the context".to_string()));
+}
+
 /// The key goes only in the environment, which holds nothing else of the session's.
 #[test]
 fn server_gets_its_key_only_through_its_environment() {
     let fake = FakeLlama::running("echo \"$@\" > arguments; /usr/bin/env > environment; exit 1");
-    fake.problem(&fake.model, &[]);
+    fake.problem(&fake.model);
     let environment = fs::read_to_string(fake.folder.path().join("environment")).unwrap();
     let mut key = "";
     for variable in environment.lines() {
@@ -220,6 +209,49 @@ fn only_servers_of_ended_sessions_are_ended() {
     }
 }
 
+/// A load ends the servers left behind before it starts its own, as they keep the memory it needs.
+#[test]
+fn servers_left_behind_are_ended_by_the_next_load() {
+    let fake = FakeLlama::running("exit 1");
+    let programs = fake.folder.path().join("of-another-session");
+    fs::create_dir(&programs).unwrap();
+    let left_behind = waiting_program_named(&programs, "llama-server");
+    record(&fake.logs, left_behind, &ended_session());
+    fake.problem(&fake.model);
+    assert!(!is_running(left_behind));
+}
+
+/// Leaving without waiting asks to end both servers of the session, and nothing else. Their records stay, for the next
+/// session to end a server that went on running.
+#[test]
+fn only_the_servers_of_the_session_are_asked_to_end() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = folder_of_the_servers_in(folder.path()).unwrap();
+    let recorded = |place: &str, program: &str, session: &str| {
+        let programs = folder.path().join(place);
+        fs::create_dir(&programs).unwrap();
+        let process_id = waiting_program_named(&programs, program);
+        record(&logs, process_id, session);
+        process_id
+    };
+    let this_session = id().to_string();
+    let of_this_session = [recorded("a", "llama-server", &this_session), recorded("b", "llama-server", &this_session)];
+    let others = [recorded("c", "llama-server", "1"), recorded("d", "another", &this_session)];
+    ask_servers_of(id().cast_signed(), &logs).unwrap();
+    let give_up_at = Instant::now() + Duration::from_secs(5);
+    while of_this_session.iter().any(|server| is_running(*server)) {
+        assert!(Instant::now() < give_up_at, "a server of the session goes on running");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(records_in(&logs).unwrap().len(), 4);
+    // Time enough for a signal sent to the others by mistake to end them.
+    thread::sleep(Duration::from_millis(300));
+    for process_id in others {
+        assert!(is_running(process_id));
+        signal(process_id, Signal::KILL);
+    }
+}
+
 /// The folder of the logs is only of this user: one open to others, or a link to another place, is refused.
 #[test]
 fn folder_of_the_servers_is_only_of_this_user() {
@@ -246,7 +278,7 @@ fn real_server_says_why_a_file_is_not_a_model() {
     let logs = folder_of_the_servers_in(folder.path()).unwrap();
     let not_a_model = folder.path().join("not-a-model.gguf");
     fs::write(&not_a_model, "this is not a model".repeat(200)).unwrap();
-    let error = load_model_with(&real_llama_server(), &logs, &not_a_model, &[]).err().unwrap().to_string();
+    let error = load_model_with(&real_llama_server(), &logs, &not_a_model, Task::Generation).err().unwrap().to_string();
     assert!(error.contains("invalid magic characters"), "{error}");
 }
 
@@ -255,11 +287,11 @@ fn real_server_says_why_a_file_is_not_a_model() {
 fn real_server_answers_only_with_its_key_and_ends_when_dropped() {
     let folder = tempfile::tempdir().unwrap();
     let logs = folder_of_the_servers_in(folder.path()).unwrap();
-    let (server, client) = load_model_with(&real_llama_server(), &logs, &small_model_file(), &[]).unwrap();
-    assert_eq!(client.get("/v1/models").unwrap().status(), 200);
-    let address = format!("http://127.0.0.1:{}", port_of(&server));
-    let without_the_key = HttpClient::to_this_machine("llama-server", &address, "wrong", Duration::from_secs(5));
-    assert_eq!(without_the_key.get("/v1/models").unwrap().status(), 401);
+    let server = load_model_with(&real_llama_server(), &logs, &small_model_file(), Task::Generation).unwrap();
+    assert!(server.client.get("/v1/models").is_ok());
+    let without_the_key = HttpClient::new(port_of(&server), "wrong", Duration::from_secs(5));
+    let refusal = without_the_key.get("/v1/models").err().unwrap().to_string();
+    assert_eq!(refusal, "llama-server reported an error: Invalid API Key");
     let (server_id, record) = (server.process.id().cast_signed(), server.record.clone());
     assert_eq!(fs::read_to_string(&record).unwrap(), id().to_string());
     drop(server);
@@ -267,9 +299,9 @@ fn real_server_answers_only_with_its_key_and_ends_when_dropped() {
 }
 
 /// Return the port in the arguments of the running server.
-fn port_of(server: &LocalServer) -> String {
+fn port_of(server: &LocalServer) -> u16 {
     let listed = Command::new("ps").args(["-p", &server.process.id().to_string(), "-o", "args="]).output().unwrap();
     let arguments = String::from_utf8(listed.stdout).unwrap();
     let (_, after) = arguments.split_once("--port ").unwrap();
-    after.split_whitespace().next().unwrap().to_string()
+    after.split_whitespace().next().unwrap().parse().unwrap()
 }

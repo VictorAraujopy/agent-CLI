@@ -11,7 +11,7 @@ use crate::screen::theme;
 
 /// What the banner tells about the session.
 pub struct Banner {
-    /// None until the first model is loaded.
+    /// None until the model is loaded.
     pub model_name: Option<String>,
     pub context_tokens: Option<u64>,
     folder: String,
@@ -49,7 +49,7 @@ impl Banner {
         };
         [
             text_rows("agent-CLI", name, width),
-            text_rows("terminal agent for GGUF or API models", tagline, width),
+            text_rows("terminal agent for local GGUF models", tagline, width),
             vec![Row::blank()],
             fact("model", model, width),
             fact("context", &context, width),

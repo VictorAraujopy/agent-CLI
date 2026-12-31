@@ -2,12 +2,12 @@
 //! each turn in the history.
 
 use std::mem;
-use std::sync::Arc;
 
 use crate::AppResult;
 use crate::history::queries::{History, SavedConversation, SavedTurn, ToolResults};
 use crate::inference::model::{Message, ModelError, Reply};
-use crate::rag::recall::{Recall, with_recalled};
+use crate::rag::embeddings::EmbeddingModel;
+use crate::rag::recall::{closest_excerpts, with_recalled};
 use crate::stop::StopFlag;
 use crate::tools::tool::ToolResult;
 
@@ -31,9 +31,9 @@ pub enum TurnEnd {
 /// runs now.
 pub struct Conversation {
     system_message: Message,
-    pub history: Arc<History>,
-    /// None when no embedding model is configured: then the turns never leave this machine to be searched.
-    recall: Option<Recall>,
+    pub history: History,
+    /// None when the user configured none, and then no earlier turn is searched.
+    embedding_model: Option<EmbeddingModel>,
     /// The messages of each earlier turn: the user's, the model's replies and the results of the tools they asked for.
     turns: Vec<Vec<Message>>,
     /// The turn that runs now, which joins the earlier ones when it is saved.
@@ -60,11 +60,11 @@ struct Turn {
 /// The conversation from one turn to the next.
 impl Conversation {
     /// Start a conversation with only the system prompt, which saves each turn and may recall earlier ones.
-    pub fn new(system_prompt: String, history: Arc<History>, recall: Option<Recall>) -> Conversation {
+    pub fn new(system_prompt: String, history: History, embedding_model: Option<EmbeddingModel>) -> Conversation {
         Conversation {
             system_message: Message::System(system_prompt),
             history,
-            recall,
+            embedding_model,
             turns: Vec::new(),
             turn: Turn::default(),
             tokens_in_context: 0,
@@ -122,11 +122,12 @@ impl Conversation {
     }
 
     /// Return the earlier turns of the folder closest to the user's message, except those the model still reads here.
-    pub fn closest_earlier_turns(&self, stop_requested: &StopFlag) -> AppResult<Vec<String>> {
-        let (Some(recall), Some(Message::User(user_text))) = (&self.recall, self.turn.messages.first()) else {
+    pub fn closest_earlier_turns(&mut self, stop_requested: &StopFlag) -> AppResult<Vec<String>> {
+        let (Some(model), Some(Message::User(user_text))) = (&mut self.embedding_model, self.turn.messages.first())
+        else {
             return Ok(Vec::new());
         };
-        recall.closest_excerpts(user_text, self.turns.len(), stop_requested)
+        closest_excerpts(model, &self.history, user_text, self.turns.len(), stop_requested)
     }
 
     /// Give the model those earlier turns to read with the user's message, in this turn only.

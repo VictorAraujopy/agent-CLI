@@ -12,7 +12,7 @@ fn command_goes_to_main_and_is_no_message() {
     assert!(session.message_sent().is_none() && session.app.view.count_of_blocks() == 0);
     assert!(session.shows("Type a message"));
     session.tell(Happening::WaitingForMessage);
-    for message in ["/ what is this", "what is /model"] {
+    for message in ["/ what is this", "what is /think"] {
         session.exchange(message, "ok");
         assert_eq!(session.message_sent().as_deref(), Some(message));
         assert!(session.shows(&format!("> {message}")));
@@ -23,25 +23,25 @@ fn command_goes_to_main_and_is_no_message() {
 #[test]
 fn command_is_marked_and_completed() {
     let mut session = Session::ready();
-    session.type_text("/mo");
-    assert!(session.shows("/model"), "the rest is suggested");
-    assert_eq!(session.app.message_box.text(), "/mo");
-    assert_ne!(session.color_of("/mo"), theme::PAPER_WHITE);
+    session.type_text("/re");
+    assert!(session.shows("/reload"), "the rest is suggested");
+    assert_eq!(session.app.message_box.text(), "/re");
+    assert_ne!(session.color_of("/re"), theme::PAPER_WHITE);
     session.press(KeyCode::Right);
-    assert_eq!(session.app.message_box.text(), "/model");
+    assert_eq!(session.app.message_box.text(), "/reload");
 }
 
-/// While another model loads the box says so, and then the screen names it and counts by its context.
+/// While the model loads again the box says so, and then the screen counts by the context it got this time.
 #[test]
-fn another_model_takes_the_place_of_the_first() {
+fn model_loaded_again_is_told_with_its_new_context() {
     let mut session = Session::ready();
     session.exchange("Hello", "one");
-    session.send("/model 2");
+    session.send("/reload");
     session.tell(Happening::LoadingModel);
     assert!(session.shows("Loading the model…") && session.shows("19%  190 tokens"));
-    session.tell(Happening::ModelLoaded { name: "author/other".to_string(), context_tokens: 2000 });
+    session.tell(Happening::ModelLoaded { name: "a-model".to_string(), context_tokens: 2000 });
     session.tell(Happening::WaitingForMessage);
-    assert!(session.shows("model: author/other   context: 2000 tokens") && session.shows("model      author/other"));
+    assert!(session.shows("model: a-model   context: 2000 tokens") && session.shows("context    2000 tokens"));
     assert!(session.shows("Type a message") && session.shows("10%  190 tokens"));
 }
 
@@ -49,11 +49,11 @@ fn another_model_takes_the_place_of_the_first() {
 #[test]
 fn quitting_during_a_command_waits_for_main() {
     let mut session = Session::ready();
-    session.send("/model 2");
+    session.send("/reload");
     session.press_control('q');
     session.tell(Happening::LoadingModel);
     assert!(session.shows("Closing as soon as the model is loaded…") && session.ending().is_none());
-    session.tell(Happening::Notice("could not open author/other".to_string(), Tone::Error));
+    session.tell(Happening::Notice("could not load a-model".to_string(), Tone::Error));
     session.tell(Happening::WaitingForMessage);
     assert_eq!(session.ending(), Some(Ok(())));
 }

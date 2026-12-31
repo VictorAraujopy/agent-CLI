@@ -1,17 +1,16 @@
-//! What the tests share: a model whose replies are written beforehand, and an HTTP server that never leaves this
-//! machine. No test reaches the internet, except to download the small model the first time.
+//! What the tests share: a model whose replies are written beforehand, and an HTTP server that answers as llama-server
+//! does. No test reaches the internet, except to download the small model the first time.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -33,24 +32,20 @@ pub struct ScriptedReply {
 
 /// A model for the tests: its tokens are characters, and it gives the replies of its script, the last one forever.
 pub struct ScriptedModel {
-    script: Mutex<VecDeque<ScriptedReply>>,
+    script: VecDeque<ScriptedReply>,
     limit: u64,
-    pub conversations_received: Mutex<Vec<Vec<Message>>>,
-    pub tools_received: Mutex<Vec<Vec<Value>>>,
-    pub thinking: Mutex<String>,
-    pub times_closed: Mutex<u32>,
+    pub conversations_received: Vec<Vec<Message>>,
+    pub tools_received: Vec<Vec<Value>>,
 }
 
 impl ScriptedModel {
     /// Return a model that gives those replies, one after the other, with room for a million characters.
     pub fn with_script(script: Vec<ScriptedReply>) -> ScriptedModel {
         ScriptedModel {
-            script: Mutex::new(script.into()),
+            script: script.into(),
             limit: 1_000_000,
-            conversations_received: Mutex::new(Vec::new()),
-            tools_received: Mutex::new(Vec::new()),
-            thinking: Mutex::new("on".to_string()),
-            times_closed: Mutex::new(0),
+            conversations_received: Vec::new(),
+            tools_received: Vec::new(),
         }
     }
 
@@ -67,23 +62,22 @@ impl ScriptedModel {
     }
 
     /// Return the reply that comes now; the last one of the script stays for the ones after it.
-    fn next_of_the_script(&self) -> ScriptedReply {
-        let mut script = self.script.lock();
-        if script.len() > 1 { script.pop_front().unwrap() } else { script[0].clone() }
+    fn next_of_the_script(&mut self) -> ScriptedReply {
+        if self.script.len() > 1 { self.script.pop_front().unwrap() } else { self.script[0].clone() }
     }
 }
 
 impl Model for ScriptedModel {
     /// Refuse a conversation that passes the limit, or hand over the pieces of the next reply.
     fn reply(
-        &self,
+        &mut self,
         messages: &[Message],
         tools: &[Value],
         stop_requested: &StopFlag,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<Reply, ModelError> {
-        self.conversations_received.lock().push(messages.to_vec());
-        self.tools_received.lock().push(tools.to_vec());
+        self.conversations_received.push(messages.to_vec());
+        self.tools_received.push(tools.to_vec());
         let mut characters = 0;
         for message in messages {
             characters += message.characters() as u64;
@@ -116,26 +110,6 @@ impl Model for ScriptedModel {
     /// Return the limit given when the model was made.
     fn context_limit(&self) -> u64 {
         self.limit
-    }
-
-    /// Return the choices of a model whose thinking is only turned on or off.
-    fn thinking_options(&self) -> &'static [&'static str] {
-        &["on", "off"]
-    }
-
-    /// Return the choice in use.
-    fn thinking(&self) -> String {
-        self.thinking.lock().clone()
-    }
-
-    /// Keep the choice, for the test to look at.
-    fn set_thinking(&self, option: &str) {
-        *self.thinking.lock() = option.to_string();
-    }
-
-    /// Remember that the model was closed.
-    fn close(&self) {
-        *self.times_closed.lock() += 1;
     }
 }
 
@@ -193,6 +167,8 @@ pub fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
 #[derive(Clone)]
 pub struct Answer {
     pub status: u16,
+    /// The address the answer sends whoever asked to, in a redirect.
+    pub location: Option<String>,
     pub lines: Vec<String>,
     /// How long the server waits after each line.
     pub pause: Duration,
@@ -209,9 +185,9 @@ pub struct Received {
     pub body: Value,
 }
 
-/// A server on this machine that gives each request the next answer, and the last one to every request after it.
+/// A server on this machine that answers each request as a test wants.
 pub struct FakeServer {
-    pub address: String,
+    pub port: u16,
     requests: Arc<Mutex<Vec<Received>>>,
     /// How many lines of each answer were sent before whoever asked closed the connection.
     lines_sent: Arc<Mutex<Vec<usize>>>,
@@ -225,16 +201,12 @@ impl Answer {
 
     /// Return an answer with that status and that JSON as its body.
     pub fn refusal(status: u16, body: &Value) -> Answer {
-        Answer { status, lines: vec![body.to_string()], pause: Duration::ZERO, drops: false }
+        Answer { status, location: None, lines: vec![body.to_string()], pause: Duration::ZERO, drops: false }
     }
 
-    /// Return an answer with a vector for the message and one for each text after it, at those similarities to it.
-    pub fn vectors(similarities: &[f64]) -> Answer {
-        let mut items = vec![json!({"index": 0, "embedding": [1, 0]})];
-        for (index, cosine) in similarities.iter().enumerate() {
-            items.push(json!({"index": index + 1, "embedding": [cosine, (1.0 - cosine * cosine).sqrt()]}));
-        }
-        Answer::json(&json!({"data": items}))
+    /// Return an answer that sends whoever asked to that address.
+    pub fn redirect(address: &str) -> Answer {
+        Answer { location: Some(address.to_string()), ..Answer::refusal(302, &Value::Null) }
     }
 
     /// Return a stream that carries the chunks, and the mark that ends it.
@@ -244,27 +216,52 @@ impl Answer {
             lines.push(format!("data: {chunk}\n\n"));
         }
         lines.push("data: [DONE]\n\n".to_string());
-        Answer { status: 200, lines, pause: Duration::ZERO, drops: false }
+        Answer { lines, ..Answer::json(&Value::Null) }
     }
 }
 
 impl FakeServer {
-    /// Start a server that gives the answers in order.
+    /// Start a server that gives the answers in order, and the last one to every request after it.
     pub fn giving(answers: Vec<Answer>) -> FakeServer {
+        FakeServer::answering(move |index, _| answers[index.min(answers.len() - 1)].clone())
+    }
+
+    /// Start an embedding server whose tokens are characters. A turn that holds the words has that similarity to every
+    /// message, and any other turn has none. A text that holds the words of the failure is refused.
+    pub fn embedding(similarities: &[(&'static str, f64)], failure: Option<&'static str>) -> FakeServer {
+        let similarities = similarities.to_vec();
+        FakeServer::answering(move |_, request| {
+            if request.what.contains("/tokenize") {
+                let characters = request.body["content"].as_str().unwrap().chars();
+                return Answer::json(&json!({"tokens": characters.map(u32::from).collect::<Vec<u32>>()}));
+            }
+            if request.what.contains("/props") {
+                return Answer::json(&json!({"default_generation_settings": {"n_ctx": 4096}}));
+            }
+            let text = text_of_tokens(&request.body["input"]);
+            if failure.is_some_and(|words| text.contains(words)) {
+                return Answer::refusal(500, &json!({"error": {"message": "overloaded"}}));
+            }
+            let known = similarities.iter().find(|(words, _)| text.contains(words));
+            let cosine = if text.starts_with("User: ") { known.map_or(0.0, |(_, cosine)| *cosine) } else { 1.0 };
+            Answer::json(&json!([{"index": 0, "embedding": [[cosine, (1.0 - cosine * cosine).sqrt()]]}]))
+        })
+    }
+
+    /// Start a server that gives each request, which comes with its place in the order, what the function returns.
+    fn answering(answer_to: impl Fn(usize, &Received) -> Answer + Send + 'static) -> FakeServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let server = FakeServer {
-            address: format!("http://{}", listener.local_addr().unwrap()),
-            requests: Arc::default(),
-            lines_sent: Arc::default(),
-        };
+        let port = listener.local_addr().unwrap().port();
+        let server = FakeServer { port, requests: Arc::default(), lines_sent: Arc::default() };
         let requests = server.requests.clone();
         let lines_sent = server.lines_sent.clone();
         thread::spawn(move || {
             for (index, connection) in listener.incoming().enumerate() {
                 let mut connection = connection.unwrap();
-                requests.lock().push(request_in(&connection));
-                let sent = send(&answers[index.min(answers.len() - 1)], &mut connection);
-                lines_sent.lock().push(sent);
+                let request = request_in(&connection);
+                requests.lock().unwrap().push(request.clone());
+                let sent = send(&answer_to(index, &request), &mut connection);
+                lines_sent.lock().unwrap().push(sent);
             }
         });
         server
@@ -272,7 +269,7 @@ impl FakeServer {
 
     /// Return every request received so far.
     pub fn requests(&self) -> Vec<Received> {
-        self.requests.lock().clone()
+        self.requests.lock().unwrap().clone()
     }
 
     /// Return the body of the last request.
@@ -280,13 +277,25 @@ impl FakeServer {
         self.requests().last().unwrap().body.clone()
     }
 
+    /// Return the texts an embedding server was asked for the vectors of, in order.
+    pub fn texts_embedded(&self) -> Vec<String> {
+        let requests = self.requests().into_iter().filter(|request| request.what.contains("/embeddings"));
+        requests.map(|request| text_of_tokens(&request.body["input"])).collect()
+    }
+
     /// Wait for the first answer to end, and return how many of its lines were sent.
     pub fn lines_sent_of_the_first_answer(&self) -> usize {
-        while self.lines_sent.lock().is_empty() {
+        while self.lines_sent.lock().unwrap().is_empty() {
             thread::sleep(Duration::from_millis(5));
         }
-        self.lines_sent.lock()[0]
+        self.lines_sent.lock().unwrap()[0]
     }
+}
+
+/// Return the text whose characters are those tokens.
+fn text_of_tokens(tokens: &Value) -> String {
+    let tokens = tokens.as_array().unwrap().iter();
+    tokens.map(|token| char::from_u32(token.as_u64().unwrap() as u32).unwrap()).collect()
 }
 
 /// Read a request, whose body is as long as its headers say.
@@ -313,8 +322,11 @@ fn request_in(connection: &TcpStream) -> Received {
 
 /// Send the answer in chunks, one for each line, and return how many lines went before the connection was closed.
 fn send(answer: &Answer, connection: &mut TcpStream) -> usize {
-    let head = format!("HTTP/1.1 {} -\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", answer.status);
-    connection.write_all(head.as_bytes()).unwrap();
+    let mut head = format!("HTTP/1.1 {} -\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n", answer.status);
+    if let Some(address) = &answer.location {
+        head.push_str(&format!("Location: {address}\r\n"));
+    }
+    connection.write_all(format!("{head}\r\n").as_bytes()).unwrap();
     for (sent, line) in answer.lines.iter().enumerate() {
         let chunk = format!("{:x}\r\n{line}\r\n", line.len());
         if connection.write_all(chunk.as_bytes()).is_err() {
@@ -332,7 +344,7 @@ fn send(answer: &Answer, connection: &mut TcpStream) -> usize {
 /// Return the small model that the tests of llama-server load, downloading it when it is missing.
 pub fn small_model_file() -> PathBuf {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _only_one_test_downloads = ONE_AT_A_TIME.lock();
+    let _only_one_test_downloads = ONE_AT_A_TIME.lock().unwrap();
     let file = project_folder().join("storage/models/stories260K-f32.gguf");
     if !file.exists() {
         let address = "https://huggingface.co/ggml-org/test-model-stories260K/resolve/\

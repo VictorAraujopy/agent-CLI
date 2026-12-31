@@ -26,12 +26,12 @@ fn main() -> Result<(), Failure> {
     let settings = load_settings()?;
     let toolbox = open_toolbox()?;
     let mut conversation = start_conversation(&settings)?;
-    let mut model = LocalModel::new(&settings.model_path);
-    let screen = Screen::open()?;
+    let mut model = LocalModel::new(&settings.model_path); //model infos
+    let screen = Screen::open(model.name())?; //load the screen
     if arguments.resumes {
         resume_conversation(&mut conversation, &toolbox, &screen)?;
     }
-    load_model(&mut model, &screen)?;
+    load_model(&mut model, &screen)?; //actually load the model
 
     while let Some(message) = screen.wait_for_message() {
         if is_command(&message) {

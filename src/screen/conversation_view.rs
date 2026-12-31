@@ -271,7 +271,9 @@ mod tests {
 
     /// Return the view of a conversation with a reply, drawn in an area of that size at the corner of the terminal.
     fn view_of(reply: &str, width: u16, height: u16) -> ConversationView {
-        let mut view = ConversationView::new(Banner::new(Path::new("/project"), Path::new("/home"))).unwrap();
+        let mut view =
+            ConversationView::new(Banner::new("a-model".to_string(), Path::new("/project"), Path::new("/home")))
+                .unwrap();
         view.add_piece(reply);
         draw(&mut view, width, height);
         view

@@ -35,7 +35,7 @@ impl Session {
     fn opened() -> Session {
         let (send_message, messages) = channel();
         let stop_requested = StopFlag::default();
-        let app = App::new(stop_requested.clone(), send_message, channel().1).unwrap();
+        let app = App::new("a-model".to_string(), stop_requested.clone(), send_message, channel().1).unwrap();
         Session { app, terminal: Terminal::new(TestBackend::new(100, 40)).unwrap(), messages, stop_requested }
     }
 
@@ -165,17 +165,17 @@ fn tool_use(name: &str, arguments: serde_json::Value) -> (crate::tools::toolbox:
     (Toolbox::new(folder.path()).unwrap().read(&call.name, &call.arguments), folder)
 }
 
-/// Until the model is loaded the box cannot be typed in and says why. Then it can, and the banner names the model.
+/// Until the model is loaded, which the banner already names, the box cannot be typed in and says why. Then it can.
 #[test]
 fn message_box_is_locked_until_the_model_is_loaded() {
     let mut session = Session::opened();
     session.tell(Happening::LoadingModel);
     session.type_text("hello");
     assert!(session.shows("Loading the model…") && session.shows("ctrl+q quit"));
-    assert!(!session.shows("hello") && !session.shows("a-model"));
+    assert!(!session.shows("hello") && session.shows("model      a-model") && session.shows("not sized yet"));
     session.tell(Happening::ModelLoaded { name: "a-model".to_string(), context_tokens: 1000 });
     session.tell(Happening::WaitingForMessage);
-    assert!(session.shows("Type a message") && session.shows("model      a-model"));
+    assert!(session.shows("Type a message") && session.shows("model      a-model") && !session.shows("model: a-model"));
     assert!(session.shows("context    1000 tokens") && session.shows("0%  0 tokens"));
     session.type_text("hello");
     assert!(session.shows("hello"));

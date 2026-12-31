@@ -12,15 +12,15 @@ use crate::screen::theme;
 /// What the banner tells about the session.
 pub struct Banner {
     /// None until the model is loaded.
-    pub model_name: Option<String>,
+    pub model_name: String,
     pub context_tokens: Option<u64>,
     folder: String,
 }
 
 impl Banner {
     /// Return the banner of a session with no model yet, which runs in that folder.
-    pub fn new(folder: &Path, home: &Path) -> Banner {
-        Banner { model_name: None, context_tokens: None, folder: with_the_home_shortened(folder, home) }
+    pub fn new(modelo: String, folder: &Path, home: &Path) -> Banner {
+        Banner { model_name: modelo, context_tokens: None, folder: with_the_home_shortened(folder, home) }
     }
 
     /// Return the banner as rows of that width, as it is that long after the screen opened.
@@ -42,7 +42,7 @@ impl Banner {
     fn text(&self, width: usize) -> Vec<Row> {
         let name = Style::new().fg(theme::PAPER_WHITE).add_modifier(Modifier::BOLD);
         let tagline = Style::new().fg(theme::HINT);
-        let model = self.model_name.as_deref().unwrap_or("none loaded");
+        let model = if self.model_name.is_empty() { "none loaded".to_string() } else { self.model_name.clone() };
         let context = match self.context_tokens {
             Some(tokens) => format!("{tokens} tokens"),
             None => "not sized yet".to_string(),
@@ -51,7 +51,7 @@ impl Banner {
             text_rows("agent-CLI", name, width),
             text_rows("terminal agent for local GGUF models", tagline, width),
             vec![Row::blank()],
-            fact("model", model, width),
+            fact("model", &model, width),
             fact("context", &context, width),
             fact("directory", &self.folder, width),
         ]
@@ -120,16 +120,15 @@ mod tests {
         lines
     }
 
-    /// The facts are beside the butterfly, and tell when there is no model yet.
+    /// The facts are beside the butterfly, with the name of the model before it is loaded.
     #[test]
     fn facts_are_beside_the_butterfly() {
-        let mut banner = Banner::new(Path::new("/home/me/projects"), Path::new("/home/me"));
+        let mut banner = Banner::new("a-model".to_string(), Path::new("/home/me/projects"), Path::new("/home/me"));
         let lines = drawn(&banner, 80);
         assert_eq!(lines.len(), 14);
         assert!(lines[4].contains("  agent-CLI  "));
-        assert!(lines[7].contains("  model      none loaded  ") && lines[8].contains("  context    not sized yet  "));
+        assert!(lines[7].contains("  model      a-model  ") && lines[8].contains("  context    not sized yet  "));
         assert!(lines[9].contains("  directory  ~/projects  "));
-        banner.model_name = Some("a-model".to_string());
         banner.context_tokens = Some(4096);
         let lines = drawn(&banner, 80);
         assert!(lines[7].contains("  model      a-model  ") && lines[8].contains("  context    4096 tokens  "));
@@ -138,7 +137,7 @@ mod tests {
     /// Where the text does not fit beside the butterfly it goes under it, and a folder out of the home is whole.
     #[test]
     fn facts_go_under_the_butterfly_when_it_is_narrow() {
-        let banner = Banner::new(Path::new("/srv/a-project"), Path::new("/home/me"));
+        let banner = Banner::new("a-model".to_string(), Path::new("/srv/a-project"), Path::new("/home/me"));
         let lines = drawn(&banner, 56);
         assert_eq!(lines.len(), 21);
         assert!(lines[13].starts_with("│  agent-CLI  "));

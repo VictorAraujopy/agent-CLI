@@ -66,11 +66,11 @@ pub struct Screen {
 
 impl Screen {
     /// Take the terminal over, and start the thread that draws in it and the one that reads the keys.
-    pub fn open() -> AppResult<Screen> {
+    pub fn open(modelo: String) -> AppResult<Screen> {
         let (happenings, happenings_received) = channel();
         let (send_message, messages) = channel();
         let stop_requested = StopFlag::default();
-        let app = App::new(stop_requested.clone(), send_message, happenings_received)?;
+        let app = App::new(modelo, stop_requested.clone(), send_message, happenings_received)?;
         let terminal = TerminalInUse::take_over()?;
         let thread = Builder::new().name("screen".to_string()).spawn(move || app.run(terminal))?;
         // From here on, leaving early also ends the thread.

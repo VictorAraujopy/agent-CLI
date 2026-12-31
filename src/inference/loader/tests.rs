@@ -294,8 +294,10 @@ fn real_server_answers_only_with_its_key_and_ends_when_dropped() {
     assert_eq!(refusal, "llama-server reported an error: Invalid API Key");
     let (server_id, record) = (server.process.id().cast_signed(), server.record.clone());
     assert_eq!(fs::read_to_string(&record).unwrap(), id().to_string());
+    let dropped_at = Instant::now();
     drop(server);
     assert!(!is_running(server_id) && !record.exists());
+    assert!(dropped_at.elapsed() < TIME_TO_END_A_SERVER / 2, "it was killed, and not asked to end");
 }
 
 /// Return the port in the arguments of the running server.

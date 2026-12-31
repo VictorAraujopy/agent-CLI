@@ -393,7 +393,10 @@ impl LocalServer {
 impl Drop for LocalServer {
     /// End the server and wait for it, which frees the memory the model takes.
     fn drop(&mut self) {
-        signal(self.process.id().cast_signed(), Signal::TERM);
+        // The number of a server that already ended may belong to another program by now.
+        if matches!(self.process.try_wait(), Ok(None)) {
+            signal(self.process.id().cast_signed(), Signal::TERM);
+        }
         let has_ended = matches!(wait_at_most(&mut self.process, TIME_TO_END_A_SERVER), Ok(Some(_)));
         if !has_ended {
             // Nothing is left to try when these fail, and a drop has nobody to tell.

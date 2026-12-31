@@ -8,7 +8,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use rusqlite::ffi::{SQLITE_OK, sqlite3, sqlite3_api_routines};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::AppResult;
 
@@ -27,8 +27,9 @@ pub fn create_database(database_file: &Path) -> AppResult<()> {
 /// Open the database for one unit of work, saved whole at its end or not at all on an error, and close it.
 pub fn in_a_transaction<T>(database_file: &Path, work: impl FnOnce(&Transaction) -> AppResult<T>) -> AppResult<T> {
     let mut connection = Connection::open(database_file)?;
+    // Immediate waits here for its turn: a write that comes after a read fails at once if another session is writing.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Dropped before the commit, which an error in the work leads to, a transaction undoes what it did.
-    let transaction = connection.transaction()?;
     let result = work(&transaction)?;
     transaction.commit()?;
     Ok(result)
@@ -55,6 +56,8 @@ pub fn load_vector_functions(connection: &Connection) -> AppResult<()> {
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::thread;
+    use std::time::Duration;
 
     use super::*;
 
@@ -93,6 +96,27 @@ mod tests {
         assert_eq!(conversations_in(&database_file), 0);
         in_a_transaction(&database_file, |transaction| Ok(transaction.execute(ONE_CONVERSATION, [])?)).unwrap();
         create_database(&database_file).unwrap();
+        assert_eq!(conversations_in(&database_file), 1);
+    }
+
+    /// Two sessions may save at the same moment: the second one waits for the first, and loses nothing.
+    #[test]
+    fn unit_of_work_waits_for_another_session_that_writes() {
+        let folder = tempfile::tempdir().unwrap();
+        let database_file = folder.path().join("history.db");
+        create_database(&database_file).unwrap();
+        let other_session = Connection::open(&database_file).unwrap();
+        other_session.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let end_of_the_other = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            other_session.execute_batch("COMMIT").unwrap();
+        });
+        in_a_transaction(&database_file, |transaction| {
+            transaction.query_row("SELECT COUNT(*) FROM conversations", [], |_| Ok(()))?;
+            Ok(transaction.execute(ONE_CONVERSATION, [])?)
+        })
+        .unwrap();
+        end_of_the_other.join().unwrap();
         assert_eq!(conversations_in(&database_file), 1);
     }
 

@@ -6,7 +6,7 @@ use crate::inference::model::{Message, thinking_and_answer};
 use crate::rag::embeddings::EmbeddingModel;
 use crate::stop::StopFlag;
 
-/// Return up to three excerpts above 0.4 of similarity, closest first, leaving out the turns in the context. A stop
+/// Return up to three excerpts above 0.45 of similarity, closest first, leaving out the turns in the context. A stop
 /// ends the search with none, as the turn it was for ends too.
 pub fn closest_excerpts(
     embedding_model: &mut EmbeddingModel,
@@ -24,9 +24,9 @@ pub fn closest_excerpts(
         history.save_excerpt(&embedding_model.name(), &turn, &excerpt, &vector)?;
     }
     let message_vector = embedding_model.vector_of(&cut_to_an_excerpt(user_text))?;
-    // The similarity is the cosine of the angle between the two vectors. At 0.4 or below a turn is taken as unrelated;
+    // The similarity is the cosine of the angle between the two vectors. At 0.45 or below a turn is taken as unrelated;
     // the scale of the cosine changes with the embedding model.
-    let minimum_similarity = 0.4;
+    let minimum_similarity = 0.45;
     let how_many = 3;
     history.excerpts_closest_to(
         &embedding_model.name(),
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(with_recalled("Hi", &["one".to_string(), "two".to_string()]), expected);
     }
 
-    /// Up to three turns come back, closest first, and only those above 0.4.
+    /// Up to three turns come back, closest first, and only those above 0.45.
     #[test]
     fn closest_turns_come_back() {
         for (similarities, expected) in [
@@ -120,7 +120,7 @@ mod tests {
                 [("turn 1", 0.7), ("turn 2", 0.95), ("turn 3", 0.65), ("turn 4", 0.8)],
                 vec!["turn 2", "turn 4", "turn 1"],
             ),
-            ([("turn 1", 0.41), ("turn 2", 0.39), ("turn 3", 0.1), ("turn 4", 0.0)], vec!["turn 1"]),
+            ([("turn 1", 0.46), ("turn 2", 0.44), ("turn 3", 0.1), ("turn 4", 0.0)], vec!["turn 1"]),
         ] {
             let folder = tempfile::tempdir().unwrap();
             let server = FakeServer::embedding(&similarities, None);

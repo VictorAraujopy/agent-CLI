@@ -9,6 +9,7 @@ use crate::AppResult;
 use crate::paths::with_links_followed;
 use crate::stop::StopFlag;
 use crate::tools::command::RunCommand;
+use crate::tools::schedule_task::ScheduleTask;
 use crate::tools::files::{EditFile, ReadFile, WriteFile};
 use crate::tools::tool::{Ending, Tool, ToolResult, schema_of};
 
@@ -39,6 +40,7 @@ impl Toolbox {
             tools: vec![
                 Box::new(ReadFile::new(&working_folder)),
                 Box::new(WriteFile::new(&working_folder)),
+                Box::new(ScheduleTask),
                 Box::new(EditFile::new(&working_folder)),
                 Box::new(RunCommand::new(&working_folder, time_limit_of_a_command)),
             ],
@@ -161,7 +163,7 @@ mod tests {
 
     use super::*;
 
-    /// The model is offered reading, writing and editing files, and running a command.
+    /// The model is offered reading, writing and editing files, scheduling a task, and running a command.
     #[test]
     fn toolbox_offers_the_file_tools_and_the_command() {
         let toolbox = Toolbox::new(Path::new("/")).unwrap();
@@ -169,7 +171,7 @@ mod tests {
         for schema in toolbox.schemas() {
             names.push(schema["function"]["name"].as_str().unwrap().to_string());
         }
-        assert_eq!(names, ["read_file", "write_file", "edit_file", "run_command"]);
+        assert_eq!(names, ["read_file", "write_file", "schedule_task", "edit_file", "run_command"]);
     }
 
     /// A call read well has the summary, the preview and the question of its tool, and runs to its result.
@@ -194,7 +196,7 @@ mod tests {
             (
                 "delete_all",
                 "{}",
-                "there is no tool delete_all: the tools are read_file, write_file, edit_file, run_command",
+                "there is no tool delete_all: the tools are read_file, write_file, schedule_task, edit_file, run_command",
             ),
             ("read_file", r#"{"path": "notes.txt""#, "the arguments are not valid JSON"),
             ("read_file", r#"["notes.txt"]"#, "the arguments must be a JSON object"),

@@ -214,3 +214,13 @@ The reason for each choice, with the measurements behind the numbers, is in [doc
 - The model only asks; the CLI is the one that executes. Writing or editing a file always waits for `y`, and so does reading a secret (`.ssh`, `.gnupg`, `.aws`, the history, `.env` and `.netrc` files). A command waits too, unless the CLI can tell it only reads and reaches no secret. Any other file, anywhere on the machine, is read with no question and goes to the model.
 - A command runs with no input and with no terminal, so it never draws over the screen, and `esc` ends it together with everything it started.
 - What a tool returns can steer the model. The chat marks of the model's format written in a file (such as `<|im_start|>`) reach the model as real marks, so a file can pose as a message of the user. Asking before every change is what keeps such a file from acting through the model: read what a call does before you answer `y`.
+
+## License
+
+Copyright 2026-2027 [VictorAraujopy](https://github.com/VictorAraujopy), under the [PolyForm Shield License 1.0.0](LICENSE.md). In short, and with the license itself being what counts:
+
+- You can use the CLI for anything, at work included, and change it.
+- You can share it, changed or not, as long as the license and the copyright notice go with it.
+- You cannot use it to make a product that competes with it, not even a free one.
+
+The code can be read by anyone, but this is not an open source license, because of that last rule. The models are not part of the project: each has a license of its own.

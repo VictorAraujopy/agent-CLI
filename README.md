@@ -12,6 +12,119 @@ A terminal agent that runs any GGUF model directly on your machine. The CLI conn
 - **Earlier conversations recalled, when you want it.** With an embedding model configured, each message is searched among the earlier turns of the folder, and the closest ones go to the model with it. The search runs on this machine as well.
 - **Your own system prompt.** A variable points to a text file with the system prompt, so you change how the agent behaves without touching the code.
 
+## Installation
+
+Requires [Rust](https://rustup.rs) (tested with 1.100), CMake, and a C and C++ compiler (on macOS, `xcode-select --install`).
+
+### 1. llama-server
+
+The CLI passes options to `llama-server` that change between versions of llama.cpp, and it is tested with commit `709fe75`. Build that version from the sources:
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout 709fe75
+cmake -B build -DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF
+cmake --build build --config Release --target llama-server
+sudo cp build/bin/llama-server /usr/local/bin/
+cd ..
+```
+
+Metal is on by default on a Mac; for an NVIDIA GPU add `-DGGML_CUDA=ON` to the first `cmake`. `-DBUILD_SHARED_LIBS=OFF` makes a single file that can be copied anywhere on the PATH. `/usr/local/bin` is already on the PATH on macOS and Linux and is the usual folder for programs built by hand.
+
+### 2. The CLI
+
+```bash
+git clone https://github.com/VictorAraujopy/agent-CLI && cd agent-CLI
+cargo install --path . --locked
+```
+
+This copies the program, `agentcli`, to `~/.cargo/bin`, so it can be called from any folder. Wherever you call it from, it reads the `.env` of the folder you cloned: the path of that folder is written in the program when it is built, so install it again after moving the folder.
+
+### 3. A model
+
+Any GGUF model made to follow instructions works; one trained to use tools works better. To start with the [recommended one](#recommended-model), from the folder you cloned:
+
+```bash
+mkdir -p storage/models
+curl -L -o storage/models/Ornith-1.5-9B-Q4_K_M.gguf \
+  https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf
+```
+
+The `storage/` folder stays out of git.
+
+### 4. The settings
+
+```bash
+cp .env.example .env
+```
+
+In the `.env`, give the path of the model:
+
+```bash
+AGENT_CLI_MODEL_PATH=storage/models/Ornith-1.5-9B-Q4_K_M.gguf
+```
+
+It is the only variable required. Now go to the folder you want to work in and call `agentcli`.
+
+## Recommended model
+
+[Ornith 1.5 9B](https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF), in the file `Ornith-1.5-9B-Q4_K_M.gguf` (5.8 GB, MIT license), is the model the author uses. It is trained for code, and it is a recommendation only: nothing in the CLI depends on it.
+
+Measured on an Apple M4 with 16 GB:
+
+- It loads with 112,384 tokens of context.
+- It writes about 13 to 16 tokens per second.
+- On ten hard programming tasks in each language, each tried twice with up to 12 minutes a try, its code was right in 16 of 20 tries in Python and 11 of 20 in Rust.
+
+On a machine with less memory, choose a smaller model.
+
+## Configuration
+
+Everything is set through environment variables, in a `.env` file that stays out of git. Copy `.env.example` to `.env` and fill in the values.
+
+| Variable | Value | Required |
+|---|---|---|
+| `AGENT_CLI_MODEL_PATH` | Path to the `.gguf` file of the model. A relative path starts at the project folder. | Yes |
+| `AGENT_CLI_SYSTEM_PROMPT_PATH` | Path to a text file with the system prompt. A relative path starts at the project folder. When empty, the project's [default prompt](src/agent/default_system_prompt.md) is used. A file with no text is an error. | No |
+| `AGENT_CLI_EMBEDDING_MODEL_PATH` | Path to the `.gguf` file of an embedding model. It turns on the recall of earlier turns. A relative path starts at the project folder. When empty, nothing is searched. | No |
+
+The default prompt tells the model to do what is clear without asking, to ask you instead of guessing when something is missing, to stop when the same thing fails twice, and to take recalled turns as suggestions and not as the request. To write your own, copy it to a file outside git, such as `storage/system_prompt.md`, and give its path.
+
+The recall was tested with EmbeddingGemma, `embeddinggemma-300M-Q8_0.gguf` (334 MB), from [ggml-org/embeddinggemma-300M-GGUF](https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF).
+
+A variable set in your shell wins over the `.env`, so another model can be tried for one session without editing the file:
+
+```bash
+AGENT_CLI_MODEL_PATH=~/models/another.gguf agentcli
+```
+
+## Running
+
+```bash
+agentcli
+```
+
+`agentcli -r` (or `--resume`) first lists the earlier conversations of the folder you call it in, to continue one.
+
+The screen opens at once and the model loads; the message box unlocks when it is ready. The banner then shows the model and the context it got, in tokens.
+
+| Key | What it does |
+|---|---|
+| `enter` | Sends the message. |
+| `esc` | Stops the turn: the reply being written, the command running, or the question about a tool, which counts as refused. What was written and done stays in the conversation. |
+| `y` / `n` | Allows or refuses the tool the screen asks about. |
+| `ctrl+q` | Quits. During the load of the model, the session closes as soon as the load ends; during a turn, it stops the turn and closes once the turn is saved, and a second `ctrl+q` closes at once. In the list of `-r` it closes at once too. |
+| `ctrl+c` | Copies the text selected with the mouse, in the conversation or in the message box. |
+
+A message that starts with a slash, with the command right after it, is a command: the session runs it and the model never receives it. While you type one the message box changes color and suggests the rest (`→` accepts). A slash followed by a space, or anywhere else in the message, is ordinary text.
+
+| Command | What it does |
+|---|---|
+| `/think` | Tells whether the model is told to think. |
+| `/think on`, `/think off` | Turns the thinking on or off, until the session ends. |
+| `/reload` | Loads the model again, for when it broke. The conversation continues. |
+
+What the model thinks before it answers is shown above the reply, in a muted color. A click on a link opens it in the browser. Each tool a reply asks for is shown under it: its name, what it acts on, the lines it would add (`+`) or remove (`-`), and, once it ran, a short summary of its result. The status line shows how much of the model's context the conversation takes, as a share and in tokens. With the recall on, a muted line under your message says how many earlier turns the model reads with it, or a line in the warning color says why the search failed.
+
 ## How it works
 
 ```
@@ -63,24 +176,6 @@ The parts, by the role each one plays:
 | Commands | Session commands, which start with `/`: `/think` and `/reload`. |
 | Screen | The terminal: hands the session what you type and shows what the session tells it. |
 
-## Configuration
-
-Everything is set through environment variables, in a `.env` file that stays out of git. Copy `.env.example` to `.env` and fill in the values.
-
-| Variable | Value | Required |
-|---|---|---|
-| `AGENT_CLI_MODEL_PATH` | Path to the `.gguf` file of the model. A relative path starts at the project folder. | Yes |
-| `AGENT_CLI_SYSTEM_PROMPT_PATH` | Path to a text file with the system prompt. A relative path starts at the project folder. When empty, the project's default prompt is used. A file with no text is an error. | No |
-| `AGENT_CLI_EMBEDDING_MODEL_PATH` | Path to the `.gguf` file of an embedding model. It turns on the recall of earlier turns. A relative path starts at the project folder. When empty, nothing is searched. | No |
-
-The recall was tested with EmbeddingGemma, `embeddinggemma-300M-Q8_0.gguf` (334 MB), from [ggml-org/embeddinggemma-300M-GGUF](https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF).
-
-A variable set in your shell wins over the `.env`, so another model can be tried for one session without editing the file:
-
-```bash
-AGENT_CLI_MODEL_PATH=~/models/another.gguf agentcli
-```
-
 ## Design decisions
 
 | Decision | Why |
@@ -126,60 +221,11 @@ AGENT_CLI_MODEL_PATH=~/models/another.gguf agentcli
 
 A model has to be loaded into memory, and it leaves memory when the CLI closes. That is why the CLI is a **session you enter and stay in**, not a command you call for each question. Every open terminal loads the model again.
 
-The model runs in a second program, `llama-server`, that has to be installed apart from the CLI, as the installation below shows.
+The model runs in a second program, `llama-server`, that has to be installed apart from the CLI, as the installation above shows.
 
 How good the replies and the tool requests are depends on how large a model your machine can hold.
 
 With the recall on, a second model stays in memory, and each message waits for its search before the model starts. The first message after turning it on waits longer, as it also indexes every earlier turn of the folder.
-
-## Installation
-
-Requires [Rust](https://rustup.rs) (tested with 1.100), a C compiler for SQLite (on macOS, `xcode-select --install`) and `llama-server` on the PATH.
-
-```bash
-cargo build --release
-```
-
-This leaves the whole program in `target/release/agentcli`. To call it by its name from any folder, make an alias to that file in your shell, or run `cargo install --path . --locked`, which copies it to `~/.cargo/bin`. Wherever you call it from, it reads the `.env` of this folder: the path of the folder is written in the program when it is built, so build it again after moving the folder.
-
-The CLI passes options to `llama-server` that change between versions of llama.cpp, and it is tested with commit `709fe75`. Build that version from the sources:
-
-```bash
-git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout 709fe75
-cmake -B build -DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF
-cmake --build build --config Release --target llama-server
-sudo cp build/bin/llama-server /usr/local/bin/
-```
-
-Metal is on by default on a Mac; for an NVIDIA GPU add `-DGGML_CUDA=ON` to the first `cmake`. `-DBUILD_SHARED_LIBS=OFF` makes a single file that can be copied anywhere on the PATH. `/usr/local/bin` is already on the PATH on macOS and Linux and is the usual folder for programs built by hand.
-
-## Running
-
-```bash
-agentcli
-```
-
-`agentcli -r` (or `--resume`) first lists the earlier conversations of the folder you call it in, to continue one.
-
-The screen opens at once and the model loads; the message box unlocks when it is ready. The banner then shows the model and the context it got, in tokens.
-
-| Key | What it does |
-|---|---|
-| `enter` | Sends the message. |
-| `esc` | Stops the turn: the reply being written, the command running, or the question about a tool, which counts as refused. What was written and done stays in the conversation. |
-| `y` / `n` | Allows or refuses the tool the screen asks about. |
-| `ctrl+q` | Quits. During the load of the model, the session closes as soon as the load ends; during a turn, it stops the turn and closes once the turn is saved, and a second `ctrl+q` closes at once. In the list of `-r` it closes at once too. |
-| `ctrl+c` | Copies the text selected with the mouse, in the conversation or in the message box. |
-
-A message that starts with a slash, with the command right after it, is a command: the session runs it and the model never receives it. While you type one the message box changes color and suggests the rest (`→` accepts). A slash followed by a space, or anywhere else in the message, is ordinary text.
-
-| Command | What it does |
-|---|---|
-| `/think` | Tells whether the model is told to think. |
-| `/think on`, `/think off` | Turns the thinking on or off, until the session ends. |
-| `/reload` | Loads the model again, for when it broke. The conversation continues. |
-
-What the model thinks before it answers is shown above the reply, in a muted color. A click on a link opens it in the browser. Each tool a reply asks for is shown under it: its name, what it acts on, the lines it would add (`+`) or remove (`-`), and, once it ran, a short summary of its result. The status line shows how much of the model's context the conversation takes, as a share and in tokens. With the recall on, a muted line under your message says how many earlier turns the model reads with it, or a line in the warning color says why the search failed.
 
 ## Security
 

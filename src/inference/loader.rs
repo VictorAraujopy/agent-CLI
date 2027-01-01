@@ -249,9 +249,9 @@ fn arguments_of(task: Task) -> &'static [&'static str] {
         Task::Generation => &[
             "--n-gpu-layers all",
             "--flash-attn on",
-            // The context grows up to what the GPU has free, leaving 512 MiB, and never below 4096 tokens.
+            // The context grows up to what the GPU has free, leaving 3 GiB, and never below 4096 tokens.
             "--fit on",
-            "--fit-target 512",
+            "--fit-target 3072",
             "--fit-ctx 4096",
             // The server tells how far it read after each batch, and a stop is seen only then: 512 tokens instead of
             // 2048 make the stop take under a second while a long conversation is read, at the same speed.

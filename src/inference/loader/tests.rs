@@ -88,7 +88,7 @@ fn arguments_are_those_of_the_task() {
     let arguments = |task: Task| server_arguments(Path::new("a model.gguf"), task, 8080).join(" ");
     let of_any_task = "--model a model.gguf --port 8080 --host 127.0.0.1 --parallel 1 --cache-ram 0 --log-timestamps \
          --log-prefix --no-webui";
-    let of_the_generation = "--n-gpu-layers all --flash-attn on --fit on --fit-target 512 --fit-ctx 4096 \
+    let of_the_generation = "--n-gpu-layers all --flash-attn on --fit on --fit-target 3072 --fit-ctx 4096 \
          --batch-size 512 --jinja";
     assert_eq!(arguments(Task::Generation), format!("{of_any_task} {of_the_generation}"));
     let of_the_embedding = "--embeddings --device none --no-repack --ctx-size 512";

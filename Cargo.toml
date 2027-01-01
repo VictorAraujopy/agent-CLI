@@ -3,6 +3,7 @@ name = "agent-cli"
 version = "0.1.0"
 edition = "2024"
 description = "Terminal agent for local GGUF models."
+license-file = "LICENSE.md"
 
 [[bin]]
 name = "agentcli"

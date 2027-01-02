@@ -7,7 +7,6 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::agent::conversation::TurnEnd;
 use crate::history::queries::{History, SavedTurn, ToolResults};
 use crate::inference::generation::LocalModel;
 use crate::inference::model::Message;
@@ -428,4 +427,13 @@ fn turns_run_on_the_real_local_model() {
     assert!(session.conversation.tokens_in_context > 10);
     assert_eq!(session.run(&mut model, &huge_text), (TurnEnd::MessageTooLong, vec![]));
     assert_eq!(session.conversation.messages_to_send().len(), 3);
+}
+
+/// A task whose turn got no reply ends with the reason, and one that got a reply, even cut, ends well.
+#[test]
+fn task_with_no_reply_says_why() {
+    let told = |end: TurnEnd| check_the_task_replied(&end).map_err(|error| error.to_string());
+    assert_eq!((told(TurnEnd::Finished), told(TurnEnd::Cut)), (Ok(()), Ok(())));
+    assert_eq!(told(TurnEnd::Failed("broken".to_string())), Err("the task failed: broken".to_string()));
+    assert!(told(TurnEnd::MessageTooLong).unwrap_err().contains("does not fit"));
 }

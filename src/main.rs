@@ -2,6 +2,7 @@
 //! step, and each step is a function it calls.
 
 use std::env;
+use std::fs::File;
 
 use agent_cli::agent::conversation::Conversation;
 use agent_cli::agent::prompt::read_system_prompt;
@@ -17,7 +18,7 @@ use agent_cli::rag::embeddings::EmbeddingModel;
 use agent_cli::resume::resume_conversation;
 use agent_cli::screen::background::{Happening, Screen};
 use agent_cli::tools::toolbox::Toolbox;
-use agent_cli::turn::{generate_reply, recall_earlier_turns, run_tools};
+use agent_cli::turn::{check_the_task_replied, generate_reply, recall_earlier_turns, run_tools};
 use agent_cli::{AppResult, Failure};
 
 /// Run the session: open the screen, load the model and answer each message of the user until they quit. Leaving main
@@ -36,10 +37,7 @@ fn main() -> Result<(), Failure> {
         resume_conversation(&mut conversation, &toolbox, &screen)?;
     }
     // Kept until the end of main, so that only one task runs at a time.
-    let _task_lock = match &arguments.task {
-        Some(_) => Some(wait_for_memory(&settings.model_path)?),
-        None => None,
-    };
+    let _task_lock = wait_if_it_is_a_task(&arguments, &settings)?;
     load_model(&mut model, &screen)?; //actually load the model
 
     while let Some(message) = screen.wait_for_message() {
@@ -59,6 +57,9 @@ fn main() -> Result<(), Failure> {
             conversation.add_results(results);
         }
         let end = conversation.save_turn();
+        if arguments.task.is_some() {
+            check_the_task_replied(&end)?;
+        }
         screen.show(Happening::TurnEnded { end, tokens_in_context: conversation.tokens_in_context });
     }
 
@@ -71,6 +72,14 @@ fn main() -> Result<(), Failure> {
 fn open_toolbox(arguments: &Arguments) -> AppResult<Toolbox> {
     let toolbox = Toolbox::new(&env::current_dir()?)?;
     Ok(if arguments.task.is_some() { toolbox.without_scheduling() } else { toolbox })
+}
+
+/// Make a task wait for its turn and for the memory of the model, and return what makes the next one wait.
+fn wait_if_it_is_a_task(arguments: &Arguments, settings: &Settings) -> AppResult<Option<File>> {
+    match &arguments.task {
+        Some(_) => Ok(Some(wait_for_memory(&settings.model_path)?)),
+        None => Ok(None),
+    }
 }
 
 /// Return a new conversation with the system prompt configured, saved in the history of the current folder. It recalls

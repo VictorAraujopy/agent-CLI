@@ -1,7 +1,8 @@
 //! The steps of a turn, which main calls one after the other: the search of earlier turns, each reply of the model and
 //! the tools it asks for. Each step shows on the screen what it does.
 
-use crate::agent::conversation::Conversation;
+use crate::AppResult;
+use crate::agent::conversation::{Conversation, TurnEnd};
 use crate::inference::model::{Model, ModelError, Reply, ToolCall};
 use crate::screen::background::{Happening, Screen};
 use crate::screen::messages::Tone;
@@ -93,4 +94,13 @@ fn result_of(tool_use: &ToolUse, toolbox: &Toolbox, screen: &Screen) -> ToolResu
         return ToolResult { text: denial.to_string(), summary: "denied".to_string(), ending: Ending::Denied };
     }
     toolbox.run(tool_use, &screen.stop_requested)
+}
+
+/// Return an error when the turn of a scheduled task got no reply, as no screen shows it and the history has no trace.
+pub fn check_the_task_replied(end: &TurnEnd) -> AppResult<()> {
+    match end {
+        TurnEnd::Finished | TurnEnd::Cut => Ok(()),
+        TurnEnd::MessageTooLong => Err("the task did not run: its prompt does not fit in the model's context".into()),
+        TurnEnd::Failed(reason) => Err(format!("the task failed: {reason}").into()),
+    }
 }

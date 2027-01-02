@@ -60,6 +60,8 @@ pub struct Screen {
     messages: Receiver<String>,
     /// Asked by the user, or by a tool they refused: the model is asked for nothing more, and no tool runs.
     pub stop_requested: StopFlag,
+    /// Every tool runs without asking the user.
+    pub allows_every_tool: bool,
     /// The thread that draws, until main waits for its end.
     thread: Option<JoinHandle<AppResult<()>>>,
 }
@@ -74,19 +76,25 @@ impl Screen {
         let terminal = TerminalInUse::take_over()?;
         let thread = Builder::new().name("screen".to_string()).spawn(move || app.run(terminal))?;
         // From here on, leaving early also ends the thread.
-        let screen = Screen { happenings: happenings.clone(), messages, stop_requested, thread: Some(thread) };
+        let screen = Screen {
+            happenings: happenings.clone(),
+            messages,
+            stop_requested,
+            allows_every_tool: false,
+            thread: Some(thread),
+        };
         Builder::new().name("keyboard".to_string()).spawn(move || read_the_terminal(&happenings))?;
         Ok(screen)
     }
 
-    /// Return the screen of a scheduled task: with no terminal, and with the prompt as the only message.
+    /// Return the screen of a scheduled task: it shows nothing, allows every tool and has the prompt as the only
+    /// message.
     pub fn without_terminal(prompt: &str) -> AppResult<Screen> {
-        let (happenings, happenings_received) = channel();
+        let (happenings, _) = channel();
         let (send_message, messages) = channel();
         send_message.send(prompt.to_string())?;
-        let thread =
-            Builder::new().name("task".to_string()).spawn(move || answer_for_the_user(&happenings_received))?;
-        Ok(Screen { happenings, messages, stop_requested: StopFlag::default(), thread: Some(thread) })
+        let stop_requested = StopFlag::default();
+        Ok(Screen { happenings, messages, stop_requested, allows_every_tool: true, thread: None })
     }
 
     /// Return a screen in no terminal, what main tells it, and the way to send main the messages of the user.
@@ -94,7 +102,8 @@ impl Screen {
     pub fn for_a_test() -> (Screen, Receiver<Happening>, Sender<String>) {
         let (happenings, happenings_received) = channel();
         let (send_message, messages) = channel();
-        let screen = Screen { happenings, messages, stop_requested: StopFlag::default(), thread: None };
+        let stop_requested = StopFlag::default();
+        let screen = Screen { happenings, messages, stop_requested, allows_every_tool: false, thread: None };
         (screen, happenings_received, send_message)
     }
 
@@ -122,8 +131,11 @@ impl Screen {
         choice.recv().ok()
     }
 
-    /// Ask whether the tool that started last may run, and wait for the answer.
+    /// Ask whether the tool that started last may run, and wait for the answer. With every tool allowed, none is asked.
     pub fn user_allows_the_tool(&self) -> bool {
+        if self.allows_every_tool {
+            return true;
+        }
         let (give_the_answer, answer) = channel();
         self.show(Happening::PermissionNeeded(give_the_answer));
         // A question that ends with no answer, because the user stopped the turn or quit, is a refusal.
@@ -156,22 +168,6 @@ impl Drop for Screen {
     }
 }
 
-/// Allow every tool of a scheduled task, as no one is there to be asked, and return why its turn failed, if it did.
-fn answer_for_the_user(happenings: &Receiver<Happening>) -> AppResult<()> {
-    for happening in happenings {
-        match happening {
-            Happening::PermissionNeeded(answer) => answer.send(true)?,
-            Happening::TurnEnded { end: TurnEnd::Failed(reason), .. } => return Err(reason.into()),
-            Happening::TurnEnded { end: TurnEnd::MessageTooLong, .. } => {
-                return Err("the prompt of the task does not fit in the context of the model".into());
-            }
-            Happening::SessionEnded => break,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Send the screen what the user does in the terminal, for as long as the program runs.
 fn read_the_terminal(happenings: &Sender<Happening>) {
     loop {
@@ -202,18 +198,14 @@ mod tests {
         assert!(!screen.user_allows_the_tool());
     }
 
-    /// A task gives main its prompt and then the end, allows every tool, and tells why its turn failed.
+    /// A task gives main its prompt and then the end, and allows every tool.
     #[test]
     fn task_runs_one_message_and_allows_every_tool() {
-        for (end, told) in [(TurnEnd::Finished, Ok(())), (TurnEnd::Failed("broken".into()), Err("broken".to_string()))]
-        {
-            let screen = Screen::without_terminal("do it").unwrap();
-            assert_eq!(screen.wait_for_message(), Some("do it".to_string()));
-            assert!(screen.user_allows_the_tool() && screen.user_allows_the_tool());
-            screen.show(Happening::TurnEnded { end, tokens_in_context: 0 });
-            assert_eq!(screen.wait_for_message(), None);
-            assert_eq!(screen.close().map_err(|error| error.to_string()), told);
-        }
+        let screen = Screen::without_terminal("do it").unwrap();
+        assert_eq!(screen.wait_for_message(), Some("do it".to_string()));
+        assert!(screen.user_allows_the_tool() && screen.user_allows_the_tool());
+        assert_eq!(screen.wait_for_message(), None);
+        screen.close().unwrap();
     }
 
     /// A session whose screen failed ends with the error, and not as one the user closed.

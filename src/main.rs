@@ -5,11 +5,12 @@ use std::env;
 
 use agent_cli::agent::conversation::Conversation;
 use agent_cli::agent::prompt::read_system_prompt;
-use agent_cli::arguments::read_arguments;
+use agent_cli::arguments::{Arguments, read_arguments};
 use agent_cli::commands::{is_command, load_model, run_command};
 use agent_cli::config::{Settings, load_settings};
 use agent_cli::history::queries::History;
 use agent_cli::inference::generation::LocalModel;
+use agent_cli::inference::memory::wait_for_memory;
 use agent_cli::inference::model::Model;
 use agent_cli::paths::home_folder;
 use agent_cli::rag::embeddings::EmbeddingModel;
@@ -24,13 +25,21 @@ use agent_cli::{AppResult, Failure};
 fn main() -> Result<(), Failure> {
     let arguments = read_arguments();
     let settings = load_settings()?;
-    let toolbox = open_toolbox()?;
+    let toolbox = open_toolbox(&arguments)?;
     let mut conversation = start_conversation(&settings)?;
     let mut model = LocalModel::new(&settings.model_path); //model infos
-    let screen = Screen::open(model.name())?; //load the screen
+    let screen = match &arguments.task {
+        Some(prompt) => Screen::without_terminal(prompt)?,
+        None => Screen::open(model.name())?, //load the screen
+    };
     if arguments.resumes {
         resume_conversation(&mut conversation, &toolbox, &screen)?;
     }
+    // Kept until the end of main, so that only one task runs at a time.
+    let _task_lock = match &arguments.task {
+        Some(_) => Some(wait_for_memory(&settings.model_path)?),
+        None => None,
+    };
     load_model(&mut model, &screen)?; //actually load the model
 
     while let Some(message) = screen.wait_for_message() {
@@ -57,9 +66,11 @@ fn main() -> Result<(), Failure> {
     Ok(())
 }
 
-/// Return the tools, which act from the folder the user called agentcli in, as a command typed there would.
-fn open_toolbox() -> AppResult<Toolbox> {
-    Toolbox::new(&env::current_dir()?)
+/// Return the tools, which act from the folder the user called agentcli in, as a command typed there would. A task
+/// gets no tool to schedule another.
+fn open_toolbox(arguments: &Arguments) -> AppResult<Toolbox> {
+    let toolbox = Toolbox::new(&env::current_dir()?)?;
+    Ok(if arguments.task.is_some() { toolbox.without_scheduling() } else { toolbox })
 }
 
 /// Return a new conversation with the system prompt configured, saved in the history of the current folder. It recalls

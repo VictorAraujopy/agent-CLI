@@ -47,6 +47,12 @@ impl Toolbox {
         })
     }
 
+    /// Return the tools without the one that schedules tasks, so that no task schedules another.
+    pub fn without_scheduling(mut self) -> Toolbox {
+        self.tools.retain(|tool| tool.name() != "schedule_task");
+        self
+    }
+
     /// Return every tool as it is offered to the model.
     pub fn schemas(&self) -> Vec<Value> {
         let mut schemas = Vec::new();
@@ -172,6 +178,14 @@ mod tests {
             names.push(schema["function"]["name"].as_str().unwrap().to_string());
         }
         assert_eq!(names, ["read_file", "write_file", "schedule_task", "edit_file", "run_command"]);
+    }
+
+    /// A task is offered every tool but the one that schedules, and a call to that one does not run.
+    #[test]
+    fn task_cannot_schedule_another() {
+        let toolbox = Toolbox::new(Path::new("/")).unwrap().without_scheduling();
+        assert_eq!(toolbox.schemas().len(), 4);
+        assert!(toolbox.read("schedule_task", "{}").problem.unwrap().contains("there is no tool schedule_task"));
     }
 
     /// A call read well has the summary, the preview and the question of its tool, and runs to its result.

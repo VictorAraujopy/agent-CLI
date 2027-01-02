@@ -4,4 +4,5 @@ pub mod chat_completions;
 pub mod generation;
 pub mod http;
 pub mod loader;
+pub mod memory;
 pub mod model;

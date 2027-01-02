@@ -120,6 +120,8 @@ agentcli
 
 `agentcli -r` (or `--resume`) first lists the earlier conversations of the folder you call it in, to continue one.
 
+`agentcli --run-task "<prompt>"` runs one prompt with no screen, saves the conversation and exits. It is what the model puts in your crontab when you ask it to schedule a task, and it waits up to 6 hours for the memory the model needs. The task runs from your home folder, so `agentcli -r` called there lists it. To cancel one, delete its line with `crontab -e`.
+
 The screen opens at once and the model loads; the message box unlocks when it is ready. The banner then shows the model and the context it got, in tokens.
 
 | Key | What it does |
@@ -212,6 +214,7 @@ The reason for each choice, with the measurements behind the numbers, is in [doc
 - No connection to the history can load an extension of SQLite. The functions of `sqlite-vec` are compiled into the program, and only the connection of the search has them.
 - A link in a reply opens only when you click it, and only if it is a web address (`http` or `https`), so a reply cannot make a file or another program open.
 - The model only asks; the CLI is the one that executes. Writing or editing a file always waits for `y`, and so does reading a secret (`.ssh`, `.gnupg`, `.aws`, the history, `.env` and `.netrc` files). A command waits too, unless the CLI can tell it only reads and reaches no secret. Any other file, anywhere on the machine, is read with no question and goes to the model.
+- A scheduled task asks nothing: no one is there to answer, so every tool runs, except the one that schedules tasks. Your `y` when it is scheduled covers all it does later. Do not schedule one that reads what other people write, such as emails: the text can tell the model to run a command.
 - A command runs with no input and with no terminal, so it never draws over the screen, and `esc` ends it together with everything it started.
 - What a tool returns can steer the model. The chat marks of the model's format written in a file (such as `<|im_start|>`) reach the model as real marks, so a file can pose as a message of the user. Asking before every change is what keeps such a file from acting through the model: read what a call does before you answer `y`.
 

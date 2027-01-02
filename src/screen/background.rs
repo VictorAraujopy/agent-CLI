@@ -79,6 +79,16 @@ impl Screen {
         Ok(screen)
     }
 
+    /// Return the screen of a scheduled task: with no terminal, and with the prompt as the only message.
+    pub fn without_terminal(prompt: &str) -> AppResult<Screen> {
+        let (happenings, happenings_received) = channel();
+        let (send_message, messages) = channel();
+        send_message.send(prompt.to_string())?;
+        let thread =
+            Builder::new().name("task".to_string()).spawn(move || answer_for_the_user(&happenings_received))?;
+        Ok(Screen { happenings, messages, stop_requested: StopFlag::default(), thread: Some(thread) })
+    }
+
     /// Return a screen in no terminal, what main tells it, and the way to send main the messages of the user.
     #[cfg(test)]
     pub fn for_a_test() -> (Screen, Receiver<Happening>, Sender<String>) {
@@ -146,6 +156,22 @@ impl Drop for Screen {
     }
 }
 
+/// Allow every tool of a scheduled task, as no one is there to be asked, and return why its turn failed, if it did.
+fn answer_for_the_user(happenings: &Receiver<Happening>) -> AppResult<()> {
+    for happening in happenings {
+        match happening {
+            Happening::PermissionNeeded(answer) => answer.send(true)?,
+            Happening::TurnEnded { end: TurnEnd::Failed(reason), .. } => return Err(reason.into()),
+            Happening::TurnEnded { end: TurnEnd::MessageTooLong, .. } => {
+                return Err("the prompt of the task does not fit in the context of the model".into());
+            }
+            Happening::SessionEnded => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Send the screen what the user does in the terminal, for as long as the program runs.
 fn read_the_terminal(happenings: &Sender<Happening>) {
     loop {
@@ -174,6 +200,20 @@ mod tests {
         let (screen, happenings, _messages) = Screen::for_a_test();
         drop(happenings);
         assert!(!screen.user_allows_the_tool());
+    }
+
+    /// A task gives main its prompt and then the end, allows every tool, and tells why its turn failed.
+    #[test]
+    fn task_runs_one_message_and_allows_every_tool() {
+        for (end, told) in [(TurnEnd::Finished, Ok(())), (TurnEnd::Failed("broken".into()), Err("broken".to_string()))]
+        {
+            let screen = Screen::without_terminal("do it").unwrap();
+            assert_eq!(screen.wait_for_message(), Some("do it".to_string()));
+            assert!(screen.user_allows_the_tool() && screen.user_allows_the_tool());
+            screen.show(Happening::TurnEnded { end, tokens_in_context: 0 });
+            assert_eq!(screen.wait_for_message(), None);
+            assert_eq!(screen.close().map_err(|error| error.to_string()), told);
+        }
     }
 
     /// A session whose screen failed ends with the error, and not as one the user closed.
